@@ -1,0 +1,131 @@
+"""Configuration and paths for a Colab experiment."""
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+
+from .bench_layout import EXPORT_MODES, FORMATS
+from .kv_layout import MAX_PROMPT_TOKENS, save_json
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+SUPPORT = Path(__file__).resolve().parent / "support"
+DEFAULT_BUILDS_ROOT = Path("/content/drive/MyDrive/Colab Notebooks/data/trtllm")
+SHORT_LENGTHS = (82, 128, 256, 512)
+LONG_LENGTHS = (*SHORT_LENGTHS, 1024, 2048, 4096)
+TRT_COMMIT = "c25c23f71786bad54d192893d696ce8043426eca"
+TRT_VERSION = "1.3.0rc20"
+LLAMA_COMMIT = "9125a2ebe8e5a38f0f4232170c134a29ed730b66"
+
+
+@dataclass(frozen=True)
+class Config:
+    builds_root: Path = DEFAULT_BUILDS_ROOT
+    prepared_w8a16: Path | None = None
+    existing_gguf: Path | None = None
+    auto_export_w8a16: bool = True
+    lengths: tuple[int, ...] = SHORT_LENGTHS
+    formats: tuple[str, ...] = tuple(FORMATS)
+    repeats: int = 5
+    decode_tokens: int = 128
+    warm_tokens: int = 16
+    warm_seed: int = 2026
+    prefill_chunk_tokens: int = 512
+    export_mode: str = "metrics"
+    compare_logits: bool = True
+    profile_cuda: bool = False
+    kv_pool_fraction: float = 0.12
+    trt_timeout: int = 3600
+    llama_timeout: int = 1800
+    pipeline_timeout: int = 14400
+    cache_dir: Path = Path("/content/kv-cache-bridge-cache")
+    model_cache: Path = Path("/content/gemma4_trt_v2_lab")
+    output_root: Path = Path("/content/gemma4_kv_quant_bench")
+    trt_env_dir: Path = Path("/content/trt-sm75-wheel-check/env")
+
+    def __post_init__(self):
+        if not self.lengths or len(set(self.lengths)) != len(self.lengths) or not all(
+            82 <= n <= MAX_PROMPT_TOKENS for n in self.lengths
+        ):
+            raise ValueError(f"Select distinct prompt lengths between 82 and {MAX_PROMPT_TOKENS}")
+        if (not self.formats or len(set(self.formats)) != len(self.formats)
+                or any(name not in FORMATS for name in self.formats)):
+            raise ValueError(f"Select distinct cache formats from {tuple(FORMATS)}")
+        if self.compare_logits and self.formats[0] != "fp16":
+            raise ValueError("Logit comparisons require fp16 as the first format")
+        if self.export_mode not in EXPORT_MODES:
+            raise ValueError(f"Select an export mode from {EXPORT_MODES}")
+        if self.prefill_chunk_tokens not in (128, 256, 512):
+            raise ValueError("prefill_chunk_tokens must be 128, 256, or 512")
+        if not 1 <= self.decode_tokens <= 128 or self.repeats < 1 or self.warm_tokens < 1:
+            raise ValueError("Set positive repeat and warmup counts and 1–128 decode steps")
+
+    @property
+    def context(self):
+        return ((max(self.lengths) + self.decode_tokens + 255) // 256) * 256
+
+    @property
+    def trt_python(self):
+        return self.trt_env_dir / "bin/python"
+
+
+@dataclass(frozen=True)
+class Run:
+    config: Config
+    output: Path
+
+    @classmethod
+    def start(cls, config: Config):
+        gpu = subprocess.check_output(
+            ["nvidia-smi", "--id=0", "--query-gpu=name,compute_cap,memory.total,driver_version",
+             "--format=csv,noheader"], text=True
+        ).strip()
+        if gpu.split(",")[1].strip() != "7.5":
+            raise RuntimeError(f"Select a T4 Colab runtime. Found {gpu}")
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        output = config.output_root / stamp
+        output.mkdir(parents=True)
+        config.cache_dir.mkdir(parents=True, exist_ok=True)
+        config.model_cache.mkdir(parents=True, exist_ok=True)
+        print(gpu, "\nOutput:", output)
+        return cls(config, output)
+
+    def json(self, name, value):
+        path = self.output / name
+        save_json(path, value)
+        return path
+
+    def logged(self, name, args, *, env=None, timeout=3600, check=True):
+        log = self.output / f"{name}.log"
+        print(f"▶ {name} → {log.name}", flush=True)
+        with log.open("w", encoding="utf-8") as output:
+            try:
+                code = subprocess.run(list(map(str, args)), env=env, stdout=output, stderr=subprocess.STDOUT,
+                                      timeout=timeout).returncode
+            except subprocess.TimeoutExpired:
+                code = 124
+                output.write(f"\nTIMEOUT after {timeout}s\n")
+        with log.open("rb") as f:
+            f.seek(max(0, log.stat().st_size - 2400))
+            print(f"{name}: exit {code}\n{f.read().decode(errors='replace')}", flush=True)
+        if check and code:
+            raise RuntimeError(f"{name} exited with code {code}. See {log}")
+        return code
+
+
+def environment():
+    env = os.environ.copy()
+    # Workers run in a separate Python environment. Import the same checkout.
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(PROJECT_ROOT), env.get("PYTHONPATH"))))
+    env["CUDA_VISIBLE_DEVICES"] = "0"
+    env.pop("GGML_CUDA_ENABLE_UNIFIED_MEMORY", None)
+    return env
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as f:
+        for block in iter(lambda: f.read(8 * 1024**2), b""):
+            digest.update(block)
+    return digest.hexdigest()

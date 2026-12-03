@@ -1,0 +1,91 @@
+"""CUDA bridge bindings. Buffers contain KV, the Python side holds addresses and metadata."""
+from contextlib import contextmanager
+import ctypes as C
+from pathlib import Path
+from time import perf_counter
+
+PTR = C.c_void_p
+SIZE = C.c_size_t
+SIGNATURES = {
+    "init": [],
+    "uuid": [PTR],
+    "versions": [C.POINTER(C.c_int), C.POINTER(C.c_int)],
+    "alloc": [SIZE, C.POINTER(PTR), PTR],
+    "open": [PTR, C.POINTER(PTR)],
+    "close": [PTR],
+    "free": [PTR],
+    "begin": [C.c_char_p, C.POINTER(PTR)],
+    "copy": [PTR, PTR, PTR, SIZE],
+    "end": [PTR, C.POINTER(C.c_float)],
+    "download": [PTR, PTR, SIZE],
+    "fill": [PTR, C.c_int, SIZE],
+    "load_quant": [C.c_char_p],
+    "quant": [PTR, PTR, PTR, SIZE, C.c_int],
+    "upload_probe": [PTR, PTR, SIZE],
+}
+
+
+class Device:
+    def __init__(self, library):
+        self.lib = C.CDLL(str(Path(library).resolve()))
+        self.lib.kv_error.restype = C.c_char_p
+        for name, arguments in SIGNATURES.items():
+            method = getattr(self.lib, f"kv_{name}")
+            method.argtypes = arguments
+            method.restype = C.c_int
+        self.call("init")
+        identity = C.create_string_buffer(33)
+        self.call("uuid", identity)
+        self.uuid = identity.value.decode()
+        driver, runtime = C.c_int(), C.c_int()
+        self.call("versions", C.byref(driver), C.byref(runtime))
+        self.versions = {"uuid": self.uuid, "cuda_driver": driver.value, "cuda_runtime": runtime.value}
+
+    def call(self, name, *args):
+        if getattr(self.lib, f"kv_{name}")(*args):
+            detail = self.lib.kv_error().decode()
+            raise RuntimeError(f"kv_{name}: {detail}")
+
+    @contextmanager
+    def allocate(self, size, handle_path):
+        ptr, handle = PTR(), C.create_string_buffer(64)
+        self.call("alloc", size, C.byref(ptr), handle)
+        try:
+            Path(handle_path).write_bytes(handle.raw)
+            yield ptr.value
+        finally:
+            self.call("free", ptr)
+
+    @contextmanager
+    def opened(self, handle_path, expected_uuid):
+        if self.uuid != expected_uuid:
+            raise RuntimeError(f"CUDA device UUID differs: {self.uuid} vs {expected_uuid}")
+        data = Path(handle_path).read_bytes()
+        if len(data) != 64:
+            raise ValueError("Invalid CUDA IPC memory handle size")
+        ptr = PTR()
+        self.call("open", C.create_string_buffer(data), C.byref(ptr))
+        try:
+            yield ptr.value
+        finally:
+            self.call("close", ptr)
+
+    @contextmanager
+    def phase(self, name, metrics, *, quant=False):
+        phase = PTR()
+        start = perf_counter()
+        self.call("begin", name.encode(), C.byref(phase))
+        try:
+            if quant:
+                yield lambda dst, src, count, dtype: self.call("quant", phase, dst, src, count, dtype)
+            else:
+                yield lambda dst, src, length: self.call("copy", phase, dst, src, length)
+        finally:
+            elapsed = C.c_float()
+            self.call("end", phase, C.byref(elapsed))
+            metrics.update(cuda_event_ms=elapsed.value, wall_ms=(perf_counter() - start) * 1000)
+
+    def download(self, ptr, size):
+        host = C.create_string_buffer(size)
+        self.call("download", host, ptr, size)
+        return host.raw

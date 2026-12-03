@@ -8,7 +8,7 @@ English | [Русский](README.ru.md)
 ![CUDA](https://img.shields.io/badge/CUDA-GPU%20native-76B900)
 ![Tested GPU](https://img.shields.io/badge/tested-Tesla%20T4%20%2F%20SM75-555555)
 
-> **Research in progress.** The current prototype transfers KV-cache state from TensorRT-LLM to llama.cpp on a single GPU. This repository is being initialized; implementation and reproduction scripts have not been published here yet.
+> **Research in progress.** The current prototype transfers KV-cache state from TensorRT-LLM to llama.cpp on a single GPU. This branch contains the single-GPU Colab implementation and benchmark.
 
 ## Motivation
 
@@ -136,9 +136,20 @@ Near-term work focuses on validating the converter against reference implementat
 
 ## Reproducing the experiments
 
-The implementation is currently being migrated from experimental notebooks into this repository. Build instructions, reproducible benchmark scripts and machine-readable benchmark artifacts will be documented alongside the code.
+[Open the benchmark in Colab](https://colab.research.google.com/github/Ferraronp/kv-cache-bridge/blob/sm75-t4-colab-single-gpu/notebooks/Gemma4_T4_KV_Quant_Benchmark.ipynb) and select a T4 GPU. The notebook mounts Drive, clones this branch, and calls the runtime preparation and benchmark modules.
 
-No installation command or released package is available at this stage.
+- `builds_root` defaults to `/content/drive/MyDrive/Colab Notebooks/data/trtllm`. It accepts a saved build or its parent. A saved build contains `manifest.json`, `runtime-lock.txt`, and the wheel under `artifacts/`. The resolver checks Python 3.12, SM75, the pinned TensorRT-LLM revision, and both SHA-256 digests.
+- Provide `prepared_w8a16` and `existing_gguf` to reuse model files. Automatic W8A16 export needs access to `google/gemma-4-E4B-it` and an `HF_TOKEN` Colab secret.
+- Use `lengths=LONG_LENGTHS` to reproduce the seven-length matrix. The notebook defaults to four short lengths and the `metrics` export mode. The `sample` and `full` modes also save KV snapshots and raw diagnostic logits.
+
+| Path | Contents |
+| --- | --- |
+| [notebooks/](notebooks/) | Colab launcher and experiment settings |
+| [colab_t4/](colab_t4/) | Runtime setup, model preparation, benchmark workers, trace audit, and ZIP export |
+| [native/](native/) | CUDA IPC, quantization kernel, llama.cpp adapter and runner |
+| [assets/](assets/) | SHA-256-pinned Linux x86_64 bridge overlay for the official llama.cpp b11896 CUDA 12.8 build |
+
+The notebook uses the prebuilt overlay. The SM75 TensorRT-LLM wheel, model weights, and measurement outputs belong to the runtime or Drive.
 
 ## Related projects
 
