@@ -9,7 +9,7 @@ import subprocess
 import sys
 import zipfile
 
-from .config import SUPPORT, TRT_COMMIT, TRT_VERSION, environment, sha256
+from .config import COLAB_MY_DRIVE, DEFAULT_BUILDS_ROOT, SUPPORT, TRT_COMMIT, TRT_VERSION, environment, sha256
 
 WHEEL_FILENAME = f"tensorrt_llm-{TRT_VERSION}-cp312-cp312-linux_x86_64.whl"
 WHEEL_SHA256 = "27c889522be39cd57f5378015baa0de030cb282b0524750d0a8ce0d7179d5f08"
@@ -25,45 +25,56 @@ class TrtBuild:
     lock_sha256: str
 
 
+def _build_manifests(root):
+    yield root / "manifest.json"
+    yield from sorted(root.glob("*/manifest.json"), key=lambda path: path.stat().st_mtime, reverse=True)
+    if root == DEFAULT_BUILDS_ROOT:
+        # The T512 restore notebook saved its bundle separately from older wheels.
+        yield COLAB_MY_DRIVE / "trt-sm75/rc20/manifest.json"
+        yield from sorted(COLAB_MY_DRIVE.glob("*/trt-sm75/rc20/manifest.json"))
+
+
 def find_build(root):
     root = Path(root).expanduser()
-    receipts = [root / "manifest.json", *sorted(
-        root.glob("*/manifest.json"), key=lambda path: path.stat().st_mtime, reverse=True)]
     checked = []
-    for path in receipts:
+    for path in _build_manifests(root):
         if not path.is_file():
             continue
         try:
             manifest = json.loads(path.read_text())
-            if (manifest.get("python"), manifest.get("architecture"), manifest.get("source_commit")) != (
-                "3.12", "75-real", TRT_COMMIT
-            ):
-                checked.append(f"{path.parent.name}: incompatible Python, architecture, or TRT revision")
-                continue
+            for field, expected in (("python", "3.12"), ("architecture", "75-real"), ("source_commit", TRT_COMMIT)):
+                actual = manifest.get(field)
+                if actual != expected:
+                    raise ValueError(f"{field} is {actual!r}, expected {expected!r}")
             receipt = manifest["wheel"]
-            if (receipt["file"], receipt["sha256"],
-                    manifest.get("gemma4_sm75_attention", {}).get("bridge_sha256")) != (
-                WHEEL_FILENAME, WHEEL_SHA256, BRIDGE_SHA256
-            ):
-                checked.append(f"{path.parent.name}: incompatible T512 wheel or attention bridge")
-                continue
-            wheel = path.parent / WHEEL_FILENAME
-            if not wheel.is_file():
-                wheel = path.parent / "artifacts" / WHEEL_FILENAME
+            if receipt["file"] != WHEEL_FILENAME:
+                raise ValueError(f"wheel filename is {receipt['file']!r}, expected {WHEEL_FILENAME!r}")
+            if receipt["sha256"] != WHEEL_SHA256:
+                raise ValueError(f"wheel SHA-256 is {receipt['sha256']}, expected T512 SHA-256 {WHEEL_SHA256}")
+            if manifest.get("gemma4_sm75_attention", {}).get("bridge_sha256") != BRIDGE_SHA256:
+                raise ValueError("manifest is missing the pinned Gemma4 SM75 attention bridge SHA-256")
             lock = path.parent / "runtime-lock.txt"
-            if not wheel.is_file() or not lock.is_file():
-                raise FileNotFoundError("Missing wheel or runtime-lock.txt")
-            if sha256(lock) != manifest["dependencies_sha256"] or sha256(wheel) != WHEEL_SHA256:
-                raise ValueError("Wheel or dependency lock SHA-256 mismatch")
+            if not lock.is_file():
+                raise FileNotFoundError("Missing runtime-lock.txt")
+            if sha256(lock) != manifest["dependencies_sha256"]:
+                raise ValueError("runtime-lock.txt SHA-256 mismatch")
+            wheel_paths = [file for file in (
+                path.parent / WHEEL_FILENAME, path.parent / "artifacts" / WHEEL_FILENAME,
+            ) if file.is_file()]
+            if not wheel_paths:
+                raise FileNotFoundError(f"Missing wheel {WHEEL_FILENAME}")
+            wheel = next((file for file in wheel_paths if sha256(file) == WHEEL_SHA256), None)
+            if wheel is None:
+                raise ValueError("wheel file SHA-256 mismatch")
             with zipfile.ZipFile(wheel) as archive:
                 if ATTENTION_BRIDGE not in archive.namelist():
                     raise ValueError("Missing SM75 attention bridge in the wheel")
             return TrtBuild(wheel, lock, WHEEL_SHA256, manifest["dependencies_sha256"])
         except (OSError, KeyError, ValueError, TypeError, AttributeError, zipfile.BadZipFile) as exc:
-            checked.append(f"{path.parent.name}: {exc}")
-    details = "\n".join(checked[:6])
+            checked.append(f"{path}: {exc}")
+    details = "\n".join(checked[:6]) or "No manifest.json found."
     raise FileNotFoundError(
-        f"No compatible SM75 build under {root}. Point builds_root to a directory containing "
+        f"No compatible T512 build found starting at {root}. Point builds_root to a directory containing "
         f"manifest.json, runtime-lock.txt and the pinned T512 wheel (directly or in artifacts/).\n{details}"
     )
 
