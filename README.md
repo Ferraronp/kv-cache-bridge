@@ -150,12 +150,14 @@ Near-term work focuses on validating the converter against reference implementat
 
 ### RTX 3060 on Windows
 
-1. Use Docker Desktop with the WSL 2 Linux container backend. CUDA 13 requires an NVIDIA R580 or newer driver.
-2. Download or clone this branch and run `run-windows.bat`. Docker builds on the European Colab runtime image.
-3. Open the [same notebook](https://colab.research.google.com/github/Ferraronp/kv-cache-bridge/blob/sm86-sm89-single-gpu/notebooks/Gemma4_SM86_SM89_KV_Benchmark.ipynb), choose **Connect to local runtime**, and paste the token URL printed by Docker. The default port is 9000. Set `KV_BRIDGE_PORT` and use the matching port in the URL as needed.
-4. Run the notebook. The Docker volume retains dependencies and model caches. The Windows `runs` folder receives ZIP archives. Local weights placed in the Windows `models` folder are visible under `/models`.
+Use Docker Desktop with the WSL 2 Linux container backend. CUDA 13 requires an NVIDIA R580 or newer driver.
 
-The default smoke run uses 82 and 512 input tokens, 16 decode steps, and four KV formats. Set `lengths=LONG_LENGTHS, repeats=5, decode_tokens=128` for the full benchmark. Start with the short profile on an RTX 3060 to limit VRAM usage. The first run downloads several large archives and checkpoints and needs tens of GiB of disk space.
+- **One click.** Run [`run-benchmark.bat`](run-benchmark.bat). It attempts to start Docker Desktop if needed, runs the smoke benchmark, and writes a ZIP to the Windows `runs` folder next to the script. Use `run-benchmark.bat --full` for the full benchmark. Failures after the GPU check produce a ZIP with diagnostic logs.
+- **Notebook.** Run `run-windows.bat`, then open the [Colab notebook](https://colab.research.google.com/github/Ferraronp/kv-cache-bridge/blob/sm86-sm89-single-gpu/notebooks/Gemma4_SM86_SM89_KV_Benchmark.ipynb). Choose **Connect to local runtime** and paste the token URL printed by Docker. The default port is 9000. Set `KV_BRIDGE_PORT` and use the matching port in the URL as needed.
+
+Both launchers share a Docker volume for the Python environment and caches. The one-click launcher reuses `gemma4-e4b-w8a16-modelopt-from-ct/` and `gemma-4-E4B-it-Q8_0.gguf` from the Windows `models` folder when available and downloads missing weights. A fresh setup needs tens of GiB of disk space.
+
+The smoke profile uses 82 and 512 input tokens, 16 decode steps, and four KV formats. For the full benchmark in the notebook, use `Config(lengths=LONG_LENGTHS, ...)`.
 
 Both cards use the prebuilt llama.cpp b11896 CUDA 12.8 backend and Linux adapter. The notebook selects the conversion cubin by SM and checks CUDA IPC, quantization and Flash Attention. TRT exports FP16 KV across all target cache formats. W8A16 applies to the model weights.
 

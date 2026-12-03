@@ -63,6 +63,10 @@ class Config:
         if not 1 <= self.decode_tokens <= 128 or self.repeats < 1 or self.warm_tokens < 1:
             raise ValueError("Set positive repeat and warmup counts and 1–128 decode steps")
 
+    @classmethod
+    def smoke(cls, **kwargs):
+        return cls(lengths=(82, 512), repeats=1, decode_tokens=16, **kwargs)
+
     @property
     def context(self):
         return ((max(self.lengths) + self.decode_tokens + 255) // 256) * 256
