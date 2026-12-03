@@ -9,4 +9,4 @@ The Colab runner loads the official llama.cpp **b11896 CUDA 12.8** backend and t
 | `libkv_cuda.so` | `kv_cuda.cpp`, built with CUDA Runtime and NVTX headers |
 | `kv_quant_sm75.cubin` | `kv_quant.cu`, compiled for `sm_75` with FP32 multiply-add fusion disabled |
 
-The patched library delegates slot selection to llama.cpp, then invokes a callback on the destination CUDA tensors. The runner uses that callback to copy FP16 rows or quantize the mapped source into the active KV cache. The overlay includes the llama.cpp and NVTX license notices.
+The patched library delegates slot selection to llama.cpp, then invokes a callback on the destination CUDA tensors. The runner uses that callback to copy FP16 rows or quantize the mapped source into the active KV cache. The overlay includes the llama.cpp and NVTX license notices. The SM86/SM89 launcher selects `assets/kv_quant_sm86.cubin` or `assets/kv_quant_sm89.cubin` instead of the bundled T4 cubin. Both use the same source and FP32 fusion setting.

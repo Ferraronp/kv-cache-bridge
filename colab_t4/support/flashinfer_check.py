@@ -1,6 +1,8 @@
 """Probe the CUDA toolchain and FlashInfer RoPE JIT on the selected GPU."""
 import sys
 
+from colab_t4.config import SUPPORTED_SMS
+
 
 
 def check_toolchain():
@@ -35,7 +37,7 @@ def check_toolchain():
         'ninja':binary_probe(ninja),'nvcc':binary_probe(nvcc),
         'cuda_roots':cuda_roots, 'MAX_JOBS':os.getenv('MAX_JOBS')},
         indent=2),flush=True)
-    assert torch.cuda.get_device_capability()==(7,5)
+    assert torch.cuda.get_device_capability() in SUPPORTED_SMS
     # Если NVCC отсутствует, JIT скажет, какое расположение CUDA оно ожидало.
 
 

@@ -11,21 +11,19 @@ from .kv_layout import MAX_PROMPT_TOKENS, save_json
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SUPPORT = Path(__file__).resolve().parent / "support"
-COLAB_MY_DRIVE = Path("/content/drive/MyDrive")
-DEFAULT_BUILDS_ROOT = COLAB_MY_DRIVE / "Colab Notebooks/data/trtllm"
+STATE_DIR = Path(os.environ.get("KV_BRIDGE_STATE", "/content/kv-cache-bridge-state"))
+SUPPORTED_SMS = {(8, 6), (8, 9)}
 SHORT_LENGTHS = (82, 128, 256, 512)
 LONG_LENGTHS = (*SHORT_LENGTHS, 1024, 2048, 4096)
-TRT_COMMIT = "c25c23f71786bad54d192893d696ce8043426eca"
 TRT_VERSION = "1.3.0rc20"
 T512_CONTEXT = 4352
 T512_CHUNK_TOKENS = 512
-T512_ATTENTION = "VANILLA / Efficient SDPA (T512)"
+T512_ATTENTION = "VANILLA / Efficient SDPA (SM86/SM89)"
 LLAMA_COMMIT = "9125a2ebe8e5a38f0f4232170c134a29ed730b66"
 
 
 @dataclass(frozen=True)
 class Config:
-    builds_root: Path = DEFAULT_BUILDS_ROOT
     prepared_w8a16: Path | None = None
     existing_gguf: Path | None = None
     auto_export_w8a16: bool = True
@@ -43,10 +41,10 @@ class Config:
     trt_timeout: int = 3600
     llama_timeout: int = 1800
     pipeline_timeout: int = 14400
-    cache_dir: Path = Path("/content/kv-cache-bridge-cache")
-    model_cache: Path = Path("/content/trt-sm75")
-    output_root: Path = Path("/content/gemma4_kv_quant_bench")
-    trt_env_dir: Path = Path("/content/trt-sm75/env")
+    cache_dir: Path = STATE_DIR / "cache"
+    model_cache: Path = STATE_DIR / "models"
+    output_root: Path = STATE_DIR / "runs"
+    trt_env_dir: Path = STATE_DIR / "trt-env"
 
     def __post_init__(self):
         if not self.lengths or len(set(self.lengths)) != len(self.lengths) or not all(
@@ -78,6 +76,7 @@ class Config:
 class Run:
     config: Config
     output: Path
+    sm: tuple[int, int]
 
     @classmethod
     def start(cls, config: Config):
@@ -85,15 +84,21 @@ class Run:
             ["nvidia-smi", "--id=0", "--query-gpu=name,compute_cap,memory.total,driver_version",
              "--format=csv,noheader"], text=True
         ).strip()
-        if gpu.split(",")[1].strip() != "7.5":
-            raise RuntimeError(f"Select a T4 Colab runtime. Found {gpu}")
+        name, capability, memory, driver = (part.strip() for part in gpu.split(","))
+        sm = tuple(map(int, capability.split(".")))
+        if sm not in SUPPORTED_SMS:
+            raise RuntimeError(f"Select RTX 3060 (SM86) or L4 (SM89). Found {gpu}")
+        if int(driver.split(".")[0]) < 580:
+            raise RuntimeError(f"The CUDA 13 runtime requires NVIDIA driver R580 or newer. Found {driver}")
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         output = config.output_root / stamp
         output.mkdir(parents=True)
         config.cache_dir.mkdir(parents=True, exist_ok=True)
         config.model_cache.mkdir(parents=True, exist_ok=True)
         print(gpu, "\nOutput:", output)
-        return cls(config, output)
+        run = cls(config, output, sm)
+        run.json("gpu.json", {"name": name, "compute_capability": capability, "memory": memory, "driver": driver})
+        return run
 
     def json(self, name, value):
         path = self.output / name
@@ -124,6 +129,12 @@ def environment():
     env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(PROJECT_ROOT), env.get("PYTHONPATH"))))
     env["CUDA_VISIBLE_DEVICES"] = "0"
     env.pop("GGML_CUDA_ENABLE_UNIFIED_MEMORY", None)
+    env.setdefault("HF_HOME", str(STATE_DIR / "hf"))
+    env.setdefault("UV_PYTHON_INSTALL_DIR", str(STATE_DIR / "python"))
+    env.setdefault("UV_CACHE_DIR", str(STATE_DIR / "uv-cache"))
+    env.setdefault("PIP_CACHE_DIR", str(STATE_DIR / "pip-cache"))
+    env.setdefault("TRITON_CACHE_DIR", str(STATE_DIR / "triton-cache"))
+    env.setdefault("FLASHINFER_WORKSPACE_BASE", str(STATE_DIR / "flashinfer"))
     return env
 
 

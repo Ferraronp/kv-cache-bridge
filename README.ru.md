@@ -6,9 +6,9 @@
 
 ![Status](https://img.shields.io/badge/status-research%20prototype-orange)
 ![CUDA](https://img.shields.io/badge/CUDA-GPU%20native-76B900)
-![Tested GPU](https://img.shields.io/badge/tested-Tesla%20T4%20%2F%20SM75-555555)
+![Target GPU](https://img.shields.io/badge/target-SM86%20%2F%20SM89-555555)
 
-> **Исследование в процессе.** Текущий прототип переносит состояние KV-кэша из TensorRT-LLM в llama.cpp на одной GPU. В этой ветке лежат реализация и бенчмарк для Colab на одной GPU.
+> **Экспериментальная ветка для RTX 3060 (SM86) и L4 (SM89).** GPU-прогоны на этих картах ещё предстоит проверить. Бенчмарк T4 доступен в [ветке SM75](https://github.com/Ferraronp/kv-cache-bridge/tree/sm75-t4-colab-single-gpu).
 
 ## Мотивация
 
@@ -51,15 +51,15 @@ flowchart LR
 - Поддержка гибридного глобального и оконного attention в Gemma 4 E4B, включая контексты длиннее окна в 512 токенов.
 - Измерение времени экспорта, размещения, prefill, decode и численного согласия.
 
-### TensorRT-LLM T512 на T4
+### Prefill на Ampere и Ada
 
-Colab запускает профиль T512 из ноутбука по оптимизации T4. Prefill идёт чанками до 512 токенов при контексте TRT 4352. Многотокенные чанки используют Efficient SDPA, однотокенные шаги используют Math SDPA. Воркер кеширует causal- и SWA-маски на GPU и применяет fused Triton RMSNorm для поддерживаемых FP16-вызовов. Таблица весов PLE хранится в RAM, на GPU передаются выбранные строки эмбеддингов.
+На обеих картах используется официальный TensorRT-LLM 1.3.0rc20 и схема prefill из T512. Prefill идёт чанками до 512 токенов при контексте TRT 4352. Многотокенные чанки используют Efficient SDPA, однотокенные шаги используют Math SDPA. Воркер кеширует causal- и SWA-маски на GPU и применяет fused Triton RMSNorm для поддерживаемых FP16-вызовов. Таблица весов PLE хранится в RAM, на GPU передаются выбранные строки эмбеддингов.
 
 Воркер читает FP16-страницы в раскладке NHD из `KVCacheManagerV2` внутри последнего forward, пока страницы принадлежат запросу. Он сохраняет все позиции global attention и последние 512 позиций SWA. Экспортированные данные остаются в VRAM через CUDA IPC, пока меняется движок. Режим `metrics` пропускает дампы KV. В режимах `sample` и `full` диагностические дампы скачиваются после decode.
 
-Colab записывает результаты проверок ядер, интервалы prefill и замеры экспорта KV. Приведённые ниже результаты получены со старым backend Math SDPA. Обновлённый перенос ещё предстоит проверить на T4.
+Colab записывает результаты проверок ядер, интервалы prefill и замеры экспорта KV. Приведённые ниже исторические результаты получены на T4 с backend Math SDPA.
 
-## Предварительные результаты
+## Исторический baseline на T4
 
 **Эксперимент:** 2 декабря 2026 года · одна NVIDIA Tesla T4 (SM75) · Gemma 4 E4B IT.
 
@@ -142,22 +142,22 @@ KL характеризует изменение выходного распре
 
 Ближайшие задачи: проверка относительно эталонных реализаций, профилирование перемещений данных, оптимизация prefill под SM75 и тестирование FP8 на подходящем оборудовании (например, NVIDIA L4 / SM89). Следующие целевые транспорты — PCIe P2P и NVLink; InfiniBand / GPUDirect RDMA рассматривается как необязательное дальнейшее расширение.
 
-## Воспроизведение экспериментов
+## Запуск
 
-[Открой бенчмарк в Colab](https://colab.research.google.com/github/Ferraronp/kv-cache-bridge/blob/sm75-t4-colab-single-gpu/notebooks/Gemma4_T4_KV_Quant_Benchmark.ipynb) и выбери T4. Ноутбук монтирует Drive, клонирует эту ветку и запускает подготовку и замеры из Python-модулей.
+### L4 в Colab
 
-- `builds_root` по умолчанию указывает на `/content/drive/MyDrive/Colab Notebooks/data/trtllm`. По умолчанию поиск также проверяет `trt-sm75/rc20` в My Drive и внутри его папок верхнего уровня. Можно указать саму папку сборки или её родительский каталог. Сборка содержит `manifest.json`, `runtime-lock.txt` и wheel в этой же папке или в `artifacts/`. Поиск проверяет Python 3.12, SM75, закреплённый коммит TensorRT-LLM и обе SHA-256.
-- Ноутбук переиспользует окружение T512 и сконвертированный checkpoint из `/content/trt-sm75`. В свежем runtime он восстанавливает wheel и lock и преобразует `Bekten/gemma-4-E4B-it-W8A16` из compressed tensors в ModelOpt W8A16. Для локальных копий можно задать `prepared_w8a16` и `existing_gguf`.
-- `lengths=LONG_LENGTHS` включает все семь длин. По умолчанию стоят четыре короткие длины и выгрузка `metrics`. Режимы `sample` и `full` дополнительно сохраняют KV и сырые логиты.
+[Открой ноутбук](https://colab.research.google.com/github/Ferraronp/kv-cache-bridge/blob/sm86-sm89-single-gpu/notebooks/Gemma4_SM86_SM89_KV_Benchmark.ipynb), выбери L4 и запусти ячейки сверху. Ноутбук скачает официальный wheel TensorRT-LLM, готовый llama.cpp и веса Gemma 4. Google Drive можно подключить первой ячейкой, если веса уже сохранены там.
 
-| Путь | Содержимое |
-| --- | --- |
-| [notebooks/](notebooks/) | Запуск в Colab и настройки эксперимента |
-| [colab_t4/](colab_t4/) | Подготовка окружения и моделей, процессы бенчмарка, аудит и экспорт ZIP |
-| [native/](native/) | CUDA IPC, ядро квантования, адаптер и runner llama.cpp |
-| [assets/](assets/) | Готовый Linux x86_64-оверлей с SHA-256 для llama.cpp b11896 CUDA 12.8 |
+### RTX 3060 в Windows
 
-Ноутбук использует готовый оверлей. Wheel TensorRT-LLM, веса и результаты замеров хранятся в runtime или на Drive.
+1. Установи Docker Desktop с Linux-контейнерами и WSL 2. Для CUDA 13 нужен драйвер NVIDIA ветки R580 или новее.
+2. Скачай или клонируй эту ветку и запусти `run-windows.bat`. Docker соберёт образ на базе европейского Colab runtime.
+3. Открой [тот же ноутбук](https://colab.research.google.com/github/Ferraronp/kv-cache-bridge/blob/sm86-sm89-single-gpu/notebooks/Gemma4_SM86_SM89_KV_Benchmark.ipynb). В меню подключения выбери **Подключиться к локальной среде выполнения** и вставь URL с токеном из консоли. По умолчанию порт 9000. Для другого порта задай `KV_BRIDGE_PORT` и используй его в URL.
+4. Запусти ноутбук. Кеши и Python-окружение остаются в Docker volume, архивы появятся в папке `runs` рядом с BAT. Готовые веса из папки `models` доступны в контейнере по пути `/models`.
+
+По умолчанию ноутбук проверяет промпты 82 и 512 токенов, 16 токенов decode и четыре формата KV. Для полного замера задай `lengths=LONG_LENGTHS, repeats=5, decode_tokens=128`. На RTX 3060 начни с короткого профиля из-за бюджета VRAM. При подготовке с нуля скачивание весов, wheel и зависимостей потребует десятки ГиБ диска.
+
+Обе карты используют готовые llama.cpp b11896 CUDA 12.8 и Linux-адаптер. Ноутбук выбирает cubin конвертера по SM и проверяет CUDA IPC, квантование и Flash Attention. Из TRT снимается FP16 KV, даже когда целевой кэш llama.cpp квантован. W8A16 относится к весам модели.
 
 ## Связанные проекты
 

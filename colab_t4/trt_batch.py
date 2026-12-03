@@ -9,7 +9,7 @@ import sys
 import time
 import traceback
 
-from .config import T512_ATTENTION, T512_CHUNK_TOKENS, T512_CONTEXT
+from .config import SUPPORTED_SMS, T512_ATTENTION, T512_CHUNK_TOKENS, T512_CONTEXT
 from .kv_layout import GLOBAL, KINDS, SWA_WINDOW, export_layout, page_spans, position_start, row_bytes, save_json
 from .support.patch_ple import TAG as PLE_TAG
 
@@ -20,7 +20,7 @@ cfg = json.loads(Path(sys.argv[3]).read_text())
 os.environ.update(TLLM_WORKER_USE_SINGLE_PROCESS="1", TRTLLM_SKIP_KV_CACHE_ESTIMATION="1",
                   TRT_LLM_DISABLE_LOAD_WEIGHTS_IN_PARALLEL="1", PYTORCH_ALLOC_CONF="expandable_segments:True")
 status = {
-    "stage": "begin", "backend": "VANILLA", "profile": "T512", "model_dir": model_dir,
+    "stage": "begin", "backend": "VANILLA", "profile": "sm86-sm89", "model_dir": model_dir,
     "kv_cache_dtype": "float16", "attention_implementation": T512_ATTENTION,
     "max_num_tokens": T512_CHUNK_TOKENS, "context": T512_CONTEXT, "chunked_prefill": True,
     "cache_prefill_masks": True, "skip_multitoken_finite_check": True,
@@ -43,7 +43,7 @@ try:
     from tensorrt_llm._torch.models import modeling_gemma4 as gm
     from tensorrt_llm.quantization import QuantAlgo
 
-    from . import sm75_v2_vanilla_bridge as bridge
+    from . import v2_sdpa_bridge as bridge
     from .t512_rmsnorm import FusedRMSNorm
 
     if cfg["prefill_chunk_tokens"] != T512_CHUNK_TOKENS or any(
@@ -52,8 +52,8 @@ try:
         raise RuntimeError("The TRT request plan does not fit the T512 context or chunk budget")
     device = torch.cuda.get_device_properties(0)
     status.update(gpu=device.name, sm=list(torch.cuda.get_device_capability()), torch=str(torch.__version__))
-    if torch.cuda.get_device_capability() != (7, 5):
-        raise RuntimeError("T512 requires a T4 SM75 CUDA runtime")
+    if torch.cuda.get_device_capability() not in SUPPORTED_SMS:
+        raise RuntimeError("Expected SM86 or SM89")
 
     config = ModelConfig.from_pretrained(model_dir, trust_remote_code=False)
     txt = config.pretrained_config
@@ -79,7 +79,10 @@ try:
         raise RuntimeError("The verified T512 CPU PLE patch is missing. Run the environment preparation.")
     status["ple_cpu_offload"] = {"tag": PLE_TAG, "sha256": ple_hash}
 
-    gm.IS_FLASHINFER_AVAILABLE = False  # PyTorch GELU as in the verified T512 setup.
+    gm.IS_FLASHINFER_AVAILABLE = False  # PyTorch GELU, as in T512.
+    # Use the same Torch RMSNorm reference as T512 for the probe and
+    # ineligible calls. The eligible path below runs the fused Triton kernel.
+    sys.modules[gm.RMSNorm.__module__].IS_FLASHINFER_AVAILABLE = False
     bridge.install()
     raw = json.loads((Path(model_dir) / "config.json").read_text())
     text_config = raw.get("text_config") or raw

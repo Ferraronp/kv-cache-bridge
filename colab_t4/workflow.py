@@ -63,8 +63,9 @@ def run_experiment(run, cuda, trt_env, models):
         "TLLM_WORKER_USE_SINGLE_PROCESS", "TRT_LLM_DISABLE_LOAD_WEIGHTS_IN_PARALLEL",
         "TRTLLM_SKIP_KV_CACHE_ESTIMATION", "TRTLLM_PLE_LOADER_PATCH_SHA256",
         "HF_HUB_DISABLE_TELEMETRY", "CUDA_VISIBLE_DEVICES", "PYTORCH_ALLOC_CONF",
+        "CUDA_HOME", "CUDA_PATH", "LIBRARY_PATH",
     )}
-    trt_overrides["LD_LIBRARY_PATH"] = os.pathsep.join([*cuda.library_dirs, trt_overrides["LD_LIBRARY_PATH"]])
+    trt_overrides["LD_LIBRARY_PATH"] = os.pathsep.join([trt_overrides["LD_LIBRARY_PATH"], *cuda.library_dirs])
     config = {
         "run_dir": str(output), "lengths": cfg.lengths, "repeats": cfg.repeats,
         "context": cfg.context, "trt_context": T512_CONTEXT,

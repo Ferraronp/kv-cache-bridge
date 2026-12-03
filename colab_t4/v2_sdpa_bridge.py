@@ -1,4 +1,4 @@
-"""T512 Efficient SDPA over the TensorRT-LLM V2 KV pages on T4."""
+"""Efficient SDPA over TensorRT-LLM V2 KV pages on Ampere and Ada."""
 
 from collections import OrderedDict
 import math
@@ -6,6 +6,7 @@ import math
 import torch
 import torch.nn.functional as F
 
+from .config import SUPPORTED_SMS
 from .kv_layout import MAX_PROMPT_TOKENS, SWA_WINDOW, page_spans
 
 MASK_CACHE_LIMIT = 32 * 1024 * 1024
@@ -235,9 +236,9 @@ def install():
     version = importlib.metadata.version("tensorrt-llm")
     if version != "1.3.0rc20":
         raise RuntimeError(f"Refusing untested TRT-LLM version {version}")
-    if torch.cuda.get_device_capability() != (7, 5):
-        raise RuntimeError("Bridge explicitly targets T4 SM75 only")
-    if getattr(vanilla, "_kv_bridge_sm75_t512_installed", False):
+    if torch.cuda.get_device_capability() not in SUPPORTED_SMS:
+        raise RuntimeError("This bridge branch expects SM86 or SM89")
+    if getattr(vanilla, "_kv_bridge_sdpa_installed", False):
         return
     def patched_prepare(self):
         AttentionMetadata.prepare(self)
@@ -252,7 +253,7 @@ def install():
         return v2_sdpa_forward(self, q, k, v, metadata, args)
     VanillaAttentionMetadata.prepare = patched_prepare
     VanillaAttention.forward = patched_forward
-    vanilla._kv_bridge_sm75_t512_installed = True
+    vanilla._kv_bridge_sdpa_installed = True
     print("T512 V2 bridge installed: Efficient SDPA prefill, Math SDPA decode", flush=True)
 
 

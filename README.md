@@ -6,9 +6,9 @@ English | [Русский](README.ru.md)
 
 ![Status](https://img.shields.io/badge/status-research%20prototype-orange)
 ![CUDA](https://img.shields.io/badge/CUDA-GPU%20native-76B900)
-![Tested GPU](https://img.shields.io/badge/tested-Tesla%20T4%20%2F%20SM75-555555)
+![Target GPU](https://img.shields.io/badge/target-SM86%20%2F%20SM89-555555)
 
-> **Research in progress.** The current prototype transfers KV-cache state from TensorRT-LLM to llama.cpp on a single GPU. This branch contains the single-GPU Colab implementation and benchmark.
+> **Experimental branch for RTX 3060 (SM86) and L4 (SM89).** Full GPU runs on these cards are pending. The T4 benchmark is available on the [SM75 branch](https://github.com/Ferraronp/kv-cache-bridge/tree/sm75-t4-colab-single-gpu).
 
 ## Motivation
 
@@ -51,15 +51,15 @@ The intended data path keeps the KV payload in GPU memory. CPU-side metadata and
 - Hybrid global and sliding-window attention in Gemma 4 E4B, including contexts beyond the 512-token sliding window.
 - Benchmarking of export, placement, prefill, decode and numerical agreement.
 
-### TensorRT-LLM T512 on T4
+### Prefill on Ampere and Ada
 
-The Colab runner uses the T512 profile from the T4 optimization notebook. It uses 512-token chunked prefill, a 4352-token TRT context, Efficient SDPA for multi-token chunks, and Math SDPA for single-token steps. The worker caches causal and SWA masks on the GPU and uses fused Triton RMSNorm for eligible FP16 calls. The PLE weight table lives in RAM and only the selected embedding rows cross to CUDA.
+The runner uses the official TensorRT-LLM 1.3.0rc20 wheel and the T512 prefill configuration. It uses 512-token chunked prefill, a 4352-token TRT context, Efficient SDPA for multi-token chunks, and Math SDPA for single-token steps. The worker caches causal and SWA masks on the GPU and uses fused Triton RMSNorm for eligible FP16 calls. The PLE weight table lives in RAM and only the selected embedding rows cross to CUDA.
 
 The worker captures FP16 NHD pages from `KVCacheManagerV2` inside the last model forward while the request still owns them. It retains all global positions and the last 512 positions for SWA. CUDA IPC keeps those pages' exported data in VRAM across the two engine processes. `metrics` skips KV dumps. `sample` and `full` intentionally download diagnostic KV after decoding.
 
-The Colab worker records kernel checks, prefill chunks and GPU export measurements separately. The results below are from the prior Math SDPA pipeline. The updated handoff still needs validation on T4.
+The Colab worker records kernel checks, prefill chunks and GPU export measurements separately. The historical results below are from the Math SDPA pipeline on T4.
 
-## Preliminary results
+## Historical T4 baseline
 
 **Experiment:** December 2, 2026 · single NVIDIA Tesla T4 (SM75) · Gemma 4 E4B IT.
 
@@ -142,22 +142,22 @@ KL measures changes in the output probability distribution; RMSE measures differ
 
 Near-term work focuses on validating the converter against reference implementations, profiling data movement, optimizing the SM75 prefill path, and testing FP8 on suitable hardware (e.g. NVIDIA L4 / SM89). PCIe P2P and NVLink are the next transport targets; InfiniBand / GPUDirect RDMA is an optional future extension.
 
-## Reproducing the experiments
+## Run the benchmark
 
-[Open the benchmark in Colab](https://colab.research.google.com/github/Ferraronp/kv-cache-bridge/blob/sm75-t4-colab-single-gpu/notebooks/Gemma4_T4_KV_Quant_Benchmark.ipynb) and select a T4 GPU. The notebook mounts Drive, clones this branch, and calls the runtime preparation and benchmark modules.
+### L4 on hosted Colab
 
-- `builds_root` defaults to `/content/drive/MyDrive/Colab Notebooks/data/trtllm`. The default also checks `trt-sm75/rc20` at the My Drive root and inside its top-level folders. An explicit `builds_root` accepts a saved build or its parent. A saved build contains `manifest.json`, `runtime-lock.txt`, and the wheel under `artifacts/`. The wheel can also sit alongside the manifest, as in the T512 notebook. The resolver checks Python 3.12, SM75, the pinned TensorRT-LLM revision, and the wheel and lock SHA-256 digests.
-- The runner reuses the T512 environment and converted checkpoint under `/content/trt-sm75`. On a fresh runtime it restores the wheel and lock, and converts `Bekten/gemma-4-E4B-it-W8A16` from compressed tensors to ModelOpt W8A16 for TRT. Use `prepared_w8a16` and `existing_gguf` to point to other local copies.
-- Use `lengths=LONG_LENGTHS` to reproduce the seven-length matrix. The notebook defaults to four short lengths and the `metrics` export mode. The `sample` and `full` modes also save KV snapshots and raw diagnostic logits.
+[Open the notebook](https://colab.research.google.com/github/Ferraronp/kv-cache-bridge/blob/sm86-sm89-single-gpu/notebooks/Gemma4_SM86_SM89_KV_Benchmark.ipynb), select an L4 GPU, and run the cells in order. The notebook downloads the official TensorRT-LLM wheel, the prebuilt llama.cpp runtime, and Gemma 4 weights. Enable the optional Drive mount in the first cell to use weights saved there.
 
-| Path | Contents |
-| --- | --- |
-| [notebooks/](notebooks/) | Colab launcher and experiment settings |
-| [colab_t4/](colab_t4/) | Runtime setup, model preparation, benchmark workers, trace audit, and ZIP export |
-| [native/](native/) | CUDA IPC, quantization kernel, llama.cpp adapter and runner |
-| [assets/](assets/) | SHA-256-pinned Linux x86_64 bridge overlay for the official llama.cpp b11896 CUDA 12.8 build |
+### RTX 3060 on Windows
 
-The notebook uses the prebuilt overlay. The SM75 TensorRT-LLM wheel, model weights, and measurement outputs belong to the runtime or Drive.
+1. Use Docker Desktop with the WSL 2 Linux container backend. CUDA 13 requires an NVIDIA R580 or newer driver.
+2. Download or clone this branch and run `run-windows.bat`. Docker builds on the European Colab runtime image.
+3. Open the [same notebook](https://colab.research.google.com/github/Ferraronp/kv-cache-bridge/blob/sm86-sm89-single-gpu/notebooks/Gemma4_SM86_SM89_KV_Benchmark.ipynb), choose **Connect to local runtime**, and paste the token URL printed by Docker. The default port is 9000. Set `KV_BRIDGE_PORT` and use the matching port in the URL as needed.
+4. Run the notebook. The Docker volume retains dependencies and model caches. The Windows `runs` folder receives ZIP archives. Local weights placed in the Windows `models` folder are visible under `/models`.
+
+The default smoke run uses 82 and 512 input tokens, 16 decode steps, and four KV formats. Set `lengths=LONG_LENGTHS, repeats=5, decode_tokens=128` for the full benchmark. Start with the short profile on an RTX 3060 to limit VRAM usage. The first run downloads several large archives and checkpoints and needs tens of GiB of disk space.
+
+Both cards use the prebuilt llama.cpp b11896 CUDA 12.8 backend and Linux adapter. The notebook selects the conversion cubin by SM and checks CUDA IPC, quantization and Flash Attention. TRT exports FP16 KV across all target cache formats. W8A16 applies to the model weights.
 
 ## Related projects
 

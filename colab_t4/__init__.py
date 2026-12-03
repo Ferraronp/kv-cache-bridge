@@ -1,1 +1,1 @@
-"""Single-GPU TensorRT-LLM to llama.cpp benchmark for Colab T4."""
+"""Single-GPU TensorRT-LLM to llama.cpp benchmark for SM86 and SM89."""

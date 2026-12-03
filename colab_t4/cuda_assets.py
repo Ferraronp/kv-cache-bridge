@@ -1,4 +1,4 @@
-"""Download the pinned llama.cpp assets and load the bundled SM75 bridge."""
+"""Prepare the pinned llama.cpp runner and the GPU-specific quantization cubin."""
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -80,15 +80,21 @@ def prepare_cuda(run):
     stock_backend, = backends
     stock_dir = stock_backend.parent
 
-    digest = ASSET.with_name("SHA256SUMS").read_text().split()[0]
+    digests = {Path(name).name: digest for digest, name in (
+        line.split() for line in ASSET.with_name("SHA256SUMS").read_text().splitlines() if line.strip()
+    )}
+    digest = digests[ASSET.name]
     if sha256(ASSET) != digest:
         raise RuntimeError(f"SHA-256 mismatch for {ASSET.name}")
     ipc_dir = cache / f"llama-ipc-{digest[:12]}"
     extract_once(ASSET, ipc_dir, digest)
     bridge = ipc_dir / "libkv_cuda.so"
     runner = ipc_dir / "kv_llama"
-    cubin = ipc_dir / "kv_quant_sm75.cubin"
-    if not all(path.is_file() for path in (bridge, runner, cubin)):
+    sm = "".join(map(str, run.sm))
+    cubin = ASSET.with_name(f"kv_quant_sm{sm}.cubin")
+    if sha256(cubin) != digests[cubin.name]:
+        raise RuntimeError(f"SHA-256 mismatch for {cubin.name}")
+    if not all(path.is_file() for path in (bridge, runner)):
         raise FileNotFoundError(f"Incomplete IPC asset in {ipc_dir}")
 
     env = environment()
@@ -119,13 +125,14 @@ def prepare_cuda(run):
     if "CUDA0" not in (run.output / "llama-backend-check.log").read_text().split():
         raise RuntimeError("CUDA0 was not registered. See llama-backend-check.log")
     run.json("llama_build.json", {"commit": LLAMA_COMMIT, "release": "b11896", "cuda_release": "12.8",
-             "release_sha256": STOCK_SHA, "ipc_bundle_sha256": digest})
+             "release_sha256": STOCK_SHA, "ipc_bundle_sha256": digest,
+             "quant_cubin": cubin.name, "quant_cubin_sha256": digests[cubin.name]})
     probe_dir = run.output / "preflight"
     probe_dir.mkdir(exist_ok=True)
     py = [sys.executable, "-u", "-m"]
     run.logged("cuda-ipc-preflight", [*py, "colab_t4.ipc_util", "probe", bridge, probe_dir], env=env, timeout=160)
     for name in run.config.formats:
         run.logged(f"flash-check-{name}", [runner, "--check-flash", *FORMATS[name]], env=env, timeout=160)
-    run.logged("quant-sm75-preflight", [*py, "colab_t4.run_bench", "quant-probe", bridge, cubin, probe_dir],
+    run.logged(f"quant-sm{sm}-preflight", [*py, "colab_t4.run_bench", "quant-probe", bridge, cubin, probe_dir],
                env=env, timeout=180)
     return CudaRuntime(bridge, runner, cubin, env, cuda_dirs)
