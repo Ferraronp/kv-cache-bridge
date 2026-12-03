@@ -1,17 +1,51 @@
-"""Experimental rc20/T4 bridge: PyTorch SDPA with TensorRT-LLM KVCacheManagerV2.
+"""T512 Efficient SDPA over the TensorRT-LLM V2 KV pages on T4."""
 
-Purpose: prove the KV V2 page lifecycle and capture a real model snapshot on
-Turing when native FMHA / FlashInfer kernels cannot launch. NOT an accelerated
-TRT-LLM attention backend and not a production-ready replacement. Test with
-FP16 and batch 1. Chunked prefill reads only the required resident SWA history.
-
-This module intentionally imports TensorRT-LLM only in install().
-"""
-
+from collections import OrderedDict
 import math
+
 import torch
 import torch.nn.functional as F
-from .kv_layout import page_spans
+
+from .kv_layout import MAX_PROMPT_TOKENS, SWA_WINDOW, page_spans
+
+MASK_CACHE_LIMIT = 32 * 1024 * 1024
+_MASK_CACHE = OrderedDict()
+_MASK_CACHE_BYTES = 0
+MASK_STATS = {'hits': 0, 'misses': 0, 'evictions': 0}
+
+
+def attention_mask(device, nq, past, first_key, window, cache=False):
+    # Positions can be expressed relative to first_key. No request or KV data
+    # is cached. Equal geometry gives exactly equal masks across layers.
+    global _MASK_CACHE_BYTES
+    offset = past - first_key
+    nk = offset + nq
+    key = (str(device), nq, offset, window)
+    if cache and key in _MASK_CACHE:
+        MASK_STATS['hits'] += 1
+        _MASK_CACHE.move_to_end(key)
+        return _MASK_CACHE[key]
+    query_pos = torch.arange(offset, nk, device=device)
+    key_pos = torch.arange(nk, device=device)
+    allowed = key_pos[None, :] <= query_pos[:, None]
+    if window is not None:
+        allowed &= key_pos[None, :] > query_pos[:, None] - window
+    mask = allowed[None, None]
+    if cache:
+        MASK_STATS['misses'] += 1
+        size = mask.numel() * mask.element_size()
+        if size <= MASK_CACHE_LIMIT:
+            while _MASK_CACHE and _MASK_CACHE_BYTES + size > MASK_CACHE_LIMIT:
+                _, evicted = _MASK_CACHE.popitem(last=False)
+                _MASK_CACHE_BYTES -= evicted.numel() * evicted.element_size()
+                MASK_STATS['evictions'] += 1
+            _MASK_CACHE[key] = mask
+            _MASK_CACHE_BYTES += size
+    return mask
+
+
+def mask_cache_stats():
+    return dict(MASK_STATS, bytes=_MASK_CACHE_BYTES, entries=len(_MASK_CACHE))
 
 
 def _page_ids(manager, req_id, layer_idx):
@@ -40,15 +74,21 @@ def _write_pages(cache, ids, old_len, k, v, block_size, layer):
         cache[pid, 1, first:first+size].copy_(v[src:src+size])
 
 
+def _sdpa_backend(nq):
+    from torch.nn.attention import SDPBackend
+
+    return SDPBackend.EFFICIENT_ATTENTION if nq > 1 else SDPBackend.MATH
+
+
 def v2_sdpa_forward(self, q, k, v, metadata, forward_args):
     """One-request at a time, page-correct functional replacement for VANILLA.
 
     - Uses actual V2 per-layer page tables, never assumes page IDs are uniform.
     - Respects KV-sharing: q-only layers read prior source's KV, never append.
-    - Uses math SDPA for sm75 including D=512, with explicit causal/SWA masks.
+    - Uses Efficient SDPA for multi-token chunks and Math SDPA for single tokens.
     - Validate required positions and skip earlier blocks outside the active SWA window.
     """
-    from torch.nn.attention import SDPBackend, sdpa_kernel
+    from torch.nn.attention import sdpa_kernel
 
     manager = metadata.kv_cache_manager
     if manager is None:
@@ -116,27 +156,24 @@ def v2_sdpa_forward(self, q, k, v, metadata, forward_args):
         total = past + nq
         first_key = max(0, past + 1 - window) if window is not None else 0
         key, value = _read_pages(buffer, ids, total, blk, index, start=first_key)
-        if not (torch.isfinite(key).all() and torch.isfinite(value).all()):
+        if nq == 1 and not (torch.isfinite(key).all() and torch.isfinite(value).all()):
             raise RuntimeError(f"Layer {index}: nonfinite KV after page read")
         if key.dtype != part_q.dtype or value.dtype != part_q.dtype:
             raise RuntimeError(f"Layer {index}: dtype mismatch Q={part_q.dtype}, KV={key.dtype}")
 
-        # SDPA inputs [1, H, Q, D]. Expand GQA explicitly for T4 math SDPA.
+        # SDPA inputs [1, H, Q, D]. Expand GQA explicitly for both SDPA kernels.
         q4 = part_q.transpose(0, 1).unsqueeze(0)
         repeat = self.num_heads // self.num_kv_heads
         k4 = key.transpose(0, 1).unsqueeze(0).repeat_interleave(repeat, dim=1)
         v4 = value.transpose(0, 1).unsqueeze(0).repeat_interleave(repeat, dim=1)
         if self.num_heads % self.num_kv_heads:
             raise RuntimeError("Invalid GQA grouping")
-        query_pos = torch.arange(past, total, device=q.device)
-        key_pos = torch.arange(first_key, total, device=q.device)
-        allowed = key_pos[None, :] <= query_pos[:, None]
-        if window is not None:
-            allowed &= key_pos[None, :] > (query_pos[:, None] - window)
-        mask = allowed.unsqueeze(0).unsqueeze(0)
+        mask = attention_mask(q.device, nq, past, first_key, window, cache=nq > 1)
         # Gemma4's q_scaling is chosen so final softmax scale equals 1.0.
         scale = None if self.q_scaling is None else 1.0 / (math.sqrt(self.head_dim) * self.q_scaling)
-        with sdpa_kernel(backends=[SDPBackend.MATH]):
+        # Enable only the selected backend so a failed Efficient SDPA launch
+        # cannot silently change the measured prefill path.
+        with sdpa_kernel(backends=[_sdpa_backend(nq)]):
             result = F.scaled_dot_product_attention(q4, k4, v4, attn_mask=mask, scale=scale)
         outs.append(result.squeeze(0).transpose(0, 1).reshape(nq, -1))
         q_offset += nq
@@ -145,6 +182,47 @@ def v2_sdpa_forward(self, q, k, v, metadata, forward_args):
     if q_offset != len(q):
         raise RuntimeError(f"Q metadata consumed {q_offset} of {len(q)} tokens")
     return torch.cat(outs, dim=0).contiguous()
+
+
+@torch.inference_mode()
+def probe_efficient(config, budget, record):
+    """Check that the pinned PyTorch build supports T512's masked FP16 shapes."""
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    heads = int(config["num_attention_heads"])
+    kv_heads = int(config["num_key_value_heads"])
+    shapes = (
+        (int(config.get("head_dim", 256)), kv_heads, SWA_WINDOW),
+        (int(config.get("global_head_dim", 512)),
+         int(config.get("num_global_key_value_heads") or kv_heads), None),
+    )
+    cases = []
+    for dim, kh, window in shapes:
+        if heads % kh:
+            raise RuntimeError(f"Unexpected GQA geometry: {heads} query heads and {kh} KV heads")
+        for nq, past in ((82, 0), (128, 0), (budget, 0), (budget, MAX_PROMPT_TOKENS - budget)):
+            first = max(0, past + 1 - window) if window is not None else 0
+            nk = past + nq - first
+            case = {"head_dim": dim, "q": nq, "kv": nk, "past": past, "window": window}
+            try:
+                q = (torch.randn(nq, heads, dim, device="cuda", dtype=torch.float16) * .15).transpose(0, 1)[None]
+                k, v = ((torch.randn(nk, kh, dim, device="cuda", dtype=torch.float16) * .15)
+                        .transpose(0, 1)[None].repeat_interleave(heads // kh, dim=1) for _ in range(2))
+                mask = attention_mask(q.device, nq, past, first, window)
+                with sdpa_kernel(backends=[_sdpa_backend(nq)]):
+                    y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=1.0)
+                with sdpa_kernel(backends=[SDPBackend.MATH]):
+                    ref = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=1.0)
+                nrmse = float((y.float() - ref.float()).square().mean().sqrt()
+                              / ref.float().square().mean().sqrt().clamp_min(1e-12))
+                case.update(passed=bool(torch.isfinite(y).all()) and nrmse <= .01, nrmse=nrmse)
+            except Exception as exc:
+                case.update(passed=False, error=repr(exc))
+            cases.append(case)
+            record({"passed": False, "cases": cases})
+            if not case["passed"]:
+                raise RuntimeError(f"T512 Efficient SDPA probe failed: {case}")
+    record({"passed": True, "cases": cases})
 
 
 def install():
@@ -159,7 +237,7 @@ def install():
         raise RuntimeError(f"Refusing untested TRT-LLM version {version}")
     if torch.cuda.get_device_capability() != (7, 5):
         raise RuntimeError("Bridge explicitly targets T4 SM75 only")
-    if getattr(vanilla, "_kv_bridge_sm75_v2_sdpa_installed", False):
+    if getattr(vanilla, "_kv_bridge_sm75_t512_installed", False):
         return
     def patched_prepare(self):
         AttentionMetadata.prepare(self)
@@ -174,14 +252,16 @@ def install():
         return v2_sdpa_forward(self, q, k, v, metadata, args)
     VanillaAttentionMetadata.prepare = patched_prepare
     VanillaAttention.forward = patched_forward
-    vanilla._kv_bridge_sm75_v2_sdpa_installed = True
-    print("✓ Experimental SM75 V2 + Vanilla/Math-SDPA bridge installed", flush=True)
+    vanilla._kv_bridge_sm75_t512_installed = True
+    print("T512 V2 bridge installed: Efficient SDPA prefill, Math SDPA decode", flush=True)
 
 
 if __name__ == '__main__':
     # CPU smoke for page-table geometry and causal/sliding math independent
     # of TensorRT-LLM; no CUDA requirement.
     import sys
+    from torch.nn.attention import SDPBackend
+    _sdpa_backend = lambda nq: SDPBackend.MATH
     from types import SimpleNamespace
     class FakeManager:
         def __init__(self):

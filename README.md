@@ -51,6 +51,14 @@ The intended data path keeps the KV payload in GPU memory. CPU-side metadata and
 - Hybrid global and sliding-window attention in Gemma 4 E4B, including contexts beyond the 512-token sliding window.
 - Benchmarking of export, placement, prefill, decode and numerical agreement.
 
+### TensorRT-LLM T512 on T4
+
+The Colab runner uses the T512 profile from the T4 optimization notebook. It uses 512-token chunked prefill, a 4352-token TRT context, Efficient SDPA for multi-token chunks, and Math SDPA for single-token steps. The worker caches causal and SWA masks on the GPU and uses fused Triton RMSNorm for eligible FP16 calls. The PLE weight table lives in RAM and only the selected embedding rows cross to CUDA.
+
+The worker captures FP16 NHD pages from `KVCacheManagerV2` inside the last model forward while the request still owns them. It retains all global positions and the last 512 positions for SWA. CUDA IPC keeps those pages' exported data in VRAM across the two engine processes. `metrics` skips KV dumps. `sample` and `full` intentionally download diagnostic KV after decoding.
+
+The Colab worker records kernel checks, prefill chunks and GPU export measurements separately. The results below are from the prior Math SDPA pipeline. The updated handoff still needs validation on T4.
+
 ## Preliminary results
 
 **Experiment:** December 2, 2026 · single NVIDIA Tesla T4 (SM75) · Gemma 4 E4B IT.
@@ -138,8 +146,8 @@ Near-term work focuses on validating the converter against reference implementat
 
 [Open the benchmark in Colab](https://colab.research.google.com/github/Ferraronp/kv-cache-bridge/blob/sm75-t4-colab-single-gpu/notebooks/Gemma4_T4_KV_Quant_Benchmark.ipynb) and select a T4 GPU. The notebook mounts Drive, clones this branch, and calls the runtime preparation and benchmark modules.
 
-- `builds_root` defaults to `/content/drive/MyDrive/Colab Notebooks/data/trtllm`. It accepts a saved build or its parent. A saved build contains `manifest.json`, `runtime-lock.txt`, and the wheel under `artifacts/`. The resolver checks Python 3.12, SM75, the pinned TensorRT-LLM revision, and both SHA-256 digests.
-- Provide `prepared_w8a16` and `existing_gguf` to reuse model files. Automatic W8A16 export needs access to `google/gemma-4-E4B-it` and an `HF_TOKEN` Colab secret.
+- `builds_root` defaults to `/content/drive/MyDrive/Colab Notebooks/data/trtllm`. It accepts a saved build or its parent. A saved build contains `manifest.json`, `runtime-lock.txt`, and the wheel under `artifacts/`. The wheel can also sit alongside the manifest, as in the T512 notebook. The resolver checks Python 3.12, SM75, the pinned TensorRT-LLM revision, and the wheel and lock SHA-256 digests.
+- The runner reuses the T512 environment and converted checkpoint under `/content/trt-sm75`. On a fresh runtime it restores the wheel and lock, and converts `Bekten/gemma-4-E4B-it-W8A16` from compressed tensors to ModelOpt W8A16 for TRT. Use `prepared_w8a16` and `existing_gguf` to point to other local copies.
 - Use `lengths=LONG_LENGTHS` to reproduce the seven-length matrix. The notebook defaults to four short lengths and the `metrics` export mode. The `sample` and `full` modes also save KV snapshots and raw diagnostic logits.
 
 | Path | Contents |

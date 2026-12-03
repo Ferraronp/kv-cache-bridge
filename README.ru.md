@@ -51,6 +51,14 @@ flowchart LR
 - Поддержка гибридного глобального и оконного attention в Gemma 4 E4B, включая контексты длиннее окна в 512 токенов.
 - Измерение времени экспорта, размещения, prefill, decode и численного согласия.
 
+### TensorRT-LLM T512 на T4
+
+Colab запускает профиль T512 из ноутбука по оптимизации T4. Prefill идёт чанками до 512 токенов при контексте TRT 4352. Многотокенные чанки используют Efficient SDPA, однотокенные шаги используют Math SDPA. Воркер кеширует causal- и SWA-маски на GPU и применяет fused Triton RMSNorm для поддерживаемых FP16-вызовов. Таблица весов PLE хранится в RAM, на GPU передаются выбранные строки эмбеддингов.
+
+Воркер читает FP16-страницы в раскладке NHD из `KVCacheManagerV2` внутри последнего forward, пока страницы принадлежат запросу. Он сохраняет все позиции global attention и последние 512 позиций SWA. Экспортированные данные остаются в VRAM через CUDA IPC, пока меняется движок. Режим `metrics` пропускает дампы KV. В режимах `sample` и `full` диагностические дампы скачиваются после decode.
+
+Colab записывает результаты проверок ядер, интервалы prefill и замеры экспорта KV. Приведённые ниже результаты получены со старым backend Math SDPA. Обновлённый перенос ещё предстоит проверить на T4.
+
 ## Предварительные результаты
 
 **Эксперимент:** 2 декабря 2026 года · одна NVIDIA Tesla T4 (SM75) · Gemma 4 E4B IT.
@@ -138,8 +146,8 @@ KL характеризует изменение выходного распре
 
 [Открой бенчмарк в Colab](https://colab.research.google.com/github/Ferraronp/kv-cache-bridge/blob/sm75-t4-colab-single-gpu/notebooks/Gemma4_T4_KV_Quant_Benchmark.ipynb) и выбери T4. Ноутбук монтирует Drive, клонирует эту ветку и запускает подготовку и замеры из Python-модулей.
 
-- `builds_root` по умолчанию указывает на `/content/drive/MyDrive/Colab Notebooks/data/trtllm`. Можно указать саму папку сборки или её родительский каталог. Сборка содержит `manifest.json`, `runtime-lock.txt` и wheel в `artifacts/`. Поиск проверяет Python 3.12, SM75, закреплённый коммит TensorRT-LLM и обе SHA-256.
-- Укажи `prepared_w8a16` и `existing_gguf`, если веса уже есть. Для автоэкспорта W8A16 нужен доступ к `google/gemma-4-E4B-it` и секрет `HF_TOKEN` в Colab.
+- `builds_root` по умолчанию указывает на `/content/drive/MyDrive/Colab Notebooks/data/trtllm`. Можно указать саму папку сборки или её родительский каталог. Сборка содержит `manifest.json`, `runtime-lock.txt` и wheel в этой же папке или в `artifacts/`. Поиск проверяет Python 3.12, SM75, закреплённый коммит TensorRT-LLM и обе SHA-256.
+- Ноутбук переиспользует окружение T512 и сконвертированный checkpoint из `/content/trt-sm75`. В свежем runtime он восстанавливает wheel и lock и преобразует `Bekten/gemma-4-E4B-it-W8A16` из compressed tensors в ModelOpt W8A16. Для локальных копий можно задать `prepared_w8a16` и `existing_gguf`.
 - `lengths=LONG_LENGTHS` включает все семь длин. По умолчанию стоят четыре короткие длины и выгрузка `metrics`. Режимы `sample` и `full` дополнительно сохраняют KV и сырые логиты.
 
 | Путь | Содержимое |

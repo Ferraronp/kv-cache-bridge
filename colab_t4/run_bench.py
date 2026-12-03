@@ -14,6 +14,7 @@ from threading import Thread
 from time import perf_counter
 import traceback
 
+from .config import T512_ATTENTION
 from .ipc_util import run_worker, snapshot_vram, read_json
 from .kv_device import Device, C
 from .kv_layout import ALIGNMENT, SWA, export_layout, position_start, row_bytes, save_json
@@ -238,7 +239,7 @@ def capture_trt(cfg, out, tmp, cases, dev, handle_a, capacity, report):
     trt_out = out / "trt"
     trt_out.mkdir()
     trt_cfg = tmp / "trt.json"
-    save_json(trt_cfg, dict(cases=cases, context=cfg["context"], uuid=dev.uuid, capacity=capacity,
+    save_json(trt_cfg, dict(cases=cases, uuid=dev.uuid, capacity=capacity,
                             ipc_a=str(handle_a), bridge=cfg["bridge"], warm_seed=cfg["warm_seed"],
                             kv_pool_fraction=cfg["kv_pool_fraction"], prefill_chunk_tokens=cfg["prefill_chunk_tokens"]))
     start = perf_counter()
@@ -280,7 +281,7 @@ def pipeline(cfg):
               "trt_model_loads": 0, "llama_model_loads": 0, "direct_placement": True,
               "llama_measured_runs_expected": len(cases) * len(cfg["formats"]),
               "arena_bytes": cap_a, "kv_rotation": "disabled", "export_mode": cfg["export_mode"],
-              "trt_attention_backend": "VANILLA / PyTorch math SDPA"}
+              "trt_attention_backend": T512_ATTENTION}
     report_path = out / "run_report.json"
     started = perf_counter()
     try:

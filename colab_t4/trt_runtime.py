@@ -4,10 +4,17 @@ import json
 import os
 from pathlib import Path
 import platform
+import shutil
 import subprocess
 import sys
+import zipfile
 
 from .config import SUPPORT, TRT_COMMIT, TRT_VERSION, environment, sha256
+
+WHEEL_FILENAME = f"tensorrt_llm-{TRT_VERSION}-cp312-cp312-linux_x86_64.whl"
+WHEEL_SHA256 = "27c889522be39cd57f5378015baa0de030cb282b0524750d0a8ce0d7179d5f08"
+BRIDGE_SHA256 = "d8a3b26d9d2bfcabdef54e57725e920c25dedeccaac35028227581bf67752a95"
+ATTENTION_BRIDGE = "tensorrt_llm/_torch/attention_backend/gemma4_sm75_attention.py"
 
 
 @dataclass(frozen=True)
@@ -34,22 +41,30 @@ def find_build(root):
                 checked.append(f"{path.parent.name}: incompatible Python, architecture, or TRT revision")
                 continue
             receipt = manifest["wheel"]
-            name = receipt["file"]
-            if Path(name).name != name or not name.endswith(".whl"):
-                raise ValueError("Invalid wheel filename in manifest")
-            wheel = path.parent / "artifacts" / name
+            if (receipt["file"], receipt["sha256"],
+                    manifest.get("gemma4_sm75_attention", {}).get("bridge_sha256")) != (
+                WHEEL_FILENAME, WHEEL_SHA256, BRIDGE_SHA256
+            ):
+                checked.append(f"{path.parent.name}: incompatible T512 wheel or attention bridge")
+                continue
+            wheel = path.parent / WHEEL_FILENAME
+            if not wheel.is_file():
+                wheel = path.parent / "artifacts" / WHEEL_FILENAME
             lock = path.parent / "runtime-lock.txt"
             if not wheel.is_file() or not lock.is_file():
                 raise FileNotFoundError("Missing wheel or runtime-lock.txt")
-            if sha256(lock) != manifest["dependencies_sha256"] or sha256(wheel) != receipt["sha256"]:
+            if sha256(lock) != manifest["dependencies_sha256"] or sha256(wheel) != WHEEL_SHA256:
                 raise ValueError("Wheel or dependency lock SHA-256 mismatch")
-            return TrtBuild(wheel, lock, receipt["sha256"], manifest["dependencies_sha256"])
-        except (OSError, KeyError, ValueError, TypeError) as exc:
+            with zipfile.ZipFile(wheel) as archive:
+                if ATTENTION_BRIDGE not in archive.namelist():
+                    raise ValueError("Missing SM75 attention bridge in the wheel")
+            return TrtBuild(wheel, lock, WHEEL_SHA256, manifest["dependencies_sha256"])
+        except (OSError, KeyError, ValueError, TypeError, AttributeError, zipfile.BadZipFile) as exc:
             checked.append(f"{path.parent.name}: {exc}")
     details = "\n".join(checked[:6])
     raise FileNotFoundError(
         f"No compatible SM75 build under {root}. Point builds_root to a directory containing "
-        f"manifest.json, runtime-lock.txt and artifacts/*.whl, or to their parent.\n{details}"
+        f"manifest.json, runtime-lock.txt and the pinned T512 wheel (directly or in artifacts/).\n{details}"
     )
 
 
@@ -94,19 +109,45 @@ def prepare_trt(run):
         run.logged("create-python312", [sys.executable, "-m", "uv", "venv", "--python", "3.12",
                                        "--managed-python", "--seed", cfg.trt_env_dir], timeout=600)
     probe = (
-        "import sys, importlib.metadata as m; assert sys.version_info[:2] == (3, 12); "
-        f"assert m.version('tensorrt-llm') == {TRT_VERSION!r}; print(m.version('tensorrt-llm'))"
+        "import sys, json, importlib.metadata as m; assert sys.version_info[:2] == (3, 12); "
+        "d = m.distribution('tensorrt-llm'); "
+        f"assert d.version == {TRT_VERSION!r}; "
+        "direct = json.loads(d.read_text('direct_url.json') or '{}'); "
+        "archive = direct.get('archive_info', {}); "
+        "digest = archive.get('hashes', {}).get('sha256') or archive.get('hash', '').removeprefix('sha256='); "
+        f"assert digest == {build.wheel_sha256!r}; "
+        "print(d.version)"
     )
     installed = run.logged("existing-trt-version", [py, "-c", probe], timeout=120, check=False) == 0
-    if not installed:
-        install_system_libs(run)
+    install_system_libs(run)
+    wheel_dir = cfg.trt_env_dir.parent / "wheels"
+    wheel_dir.mkdir(parents=True, exist_ok=True)
+    wheel = wheel_dir / WHEEL_FILENAME
+    if not wheel.is_file() or sha256(wheel) != WHEEL_SHA256:
+        pending = wheel.with_suffix(".part")
+        shutil.copyfile(build.wheel, pending)
+        if sha256(pending) != WHEEL_SHA256:
+            raise RuntimeError("Local T512 wheel copy failed SHA-256 verification")
+        pending.replace(wheel)
+    lock = cfg.trt_env_dir.parent / "runtime-lock.txt"
+    known_lock = lock.is_file() and sha256(lock) == build.lock_sha256
+    if not installed or not known_lock:
         common = ["--prefer-binary", "--only-binary=torch,torchvision,torchaudio,triton,tensorrt-cu13-bindings",
                   "--extra-index-url", "https://download.pytorch.org/whl/cu130",
                   "--extra-index-url", "https://pypi.nvidia.com"]
         pip = [py, "-m", "pip", "install"]
-        run.logged("restore-locked-runtime", [*pip, *common, "-r", build.lock], timeout=3600)
-        run.logged("install-sm75-wheel", [*pip, "--no-deps", "--force-reinstall", build.wheel], timeout=900)
-        run.logged("resolve-wheel-requires-dist", [*pip, *common, "-c", build.lock, build.wheel], timeout=3600)
+        run.logged("restore-locked-runtime", [*pip, *common, "-r", build.lock], timeout=5400)
+        if not installed:
+            run.logged("install-sm75-wheel", [*pip, "--no-deps", "--force-reinstall", wheel], timeout=900)
+        run.logged("resolve-wheel-requires-dist", [*pip, *common, "-c", build.lock, wheel], timeout=3600)
+        run.logged("trt-pip-check", [py, "-m", "pip", "check"], timeout=180)
+        pending = lock.with_suffix(".part")
+        shutil.copyfile(build.lock, pending)
+        if sha256(pending) != build.lock_sha256:
+            raise RuntimeError("Local runtime lock copy failed SHA-256 verification")
+        pending.replace(lock)
+    if not (py.parent / "ninja").is_file():
+        run.logged("install-ninja", [py, "-m", "pip", "install", "--only-binary=:all:", "ninja"], timeout=600)
     run.logged("trt-version", [py, "-c", probe], timeout=120)
 
     env = environment()
@@ -114,15 +155,24 @@ def prepare_trt(run):
     env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, [*libdirs, env.get("LD_LIBRARY_PATH")]))
     env["PATH"] = os.pathsep.join([str(cfg.trt_env_dir / "bin"), env.get("PATH", "")])
     env.update(MAX_JOBS="2", FLASHINFER_JIT_VERBOSE="1", TLLM_WORKER_USE_SINGLE_PROCESS="1",
-               TRT_LLM_DISABLE_LOAD_WEIGHTS_IN_PARALLEL="1", HF_HUB_DISABLE_TELEMETRY="1",
+               TRT_LLM_DISABLE_LOAD_WEIGHTS_IN_PARALLEL="1", TRTLLM_SKIP_KV_CACHE_ESTIMATION="1",
+               HF_HUB_DISABLE_TELEMETRY="1",
                PYTORCH_ALLOC_CONF="expandable_segments:True")
-    run.logged("verified-sm75-patches", [py, SUPPORT / "patch_trt.py"], env=env, timeout=120)
-    run.logged("trt-import", [py, "-c", "import torch,tensorrt_llm; "
-               "assert torch.cuda.get_device_capability()==(7,5); print(tensorrt_llm.__version__)"], env=env, timeout=180)
+    patch_receipt = run.output / "ple_cpu_offload.json"
+    run.logged("t512-ple-patch", [py, SUPPORT / "patch_ple.py", wheel, patch_receipt], env=env, timeout=120)
+    env["TRTLLM_PLE_LOADER_PATCH_SHA256"] = json.loads(patch_receipt.read_text())["sha256"]
+    run.logged("trt-import", [py, "-c", (
+        "import torch,tensorrt_llm,triton; "
+        "from tensorrt_llm._utils import mpi_allgather; "
+        "from tensorrt_llm.bindings.BuildInfo import ENABLE_MULTI_DEVICE; "
+        "from tensorrt_llm._torch.attention_backend.gemma4_sm75_attention import run_gemma4_sm75_attention; "
+        "assert torch.cuda.get_device_capability() == (7,5) and not ENABLE_MULTI_DEVICE; "
+        "assert mpi_allgather([1,2]) == [[1,2]]; print(tensorrt_llm.__version__, torch.__version__, triton.__version__)"
+    )], env=env, timeout=180)
     for probe_name, timeout in (("toolchain", 180), ("rope", 600)):
         run.logged(f"flashinfer-{probe_name}", [py, "-u", SUPPORT / "flashinfer_check.py", probe_name],
                    env=env, timeout=timeout)
     run.json("build_manifest_summary.json", {"wheel": build.wheel.name, "wheel_sha256": build.wheel_sha256,
              "trt_commit": TRT_COMMIT, "architecture": "sm75", "runtime_lock_sha256": build.lock_sha256,
-             "reused_trt_environment": installed})
+             "reused_trt_environment": installed and known_lock})
     return env

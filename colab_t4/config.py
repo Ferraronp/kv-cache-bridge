@@ -16,6 +16,9 @@ SHORT_LENGTHS = (82, 128, 256, 512)
 LONG_LENGTHS = (*SHORT_LENGTHS, 1024, 2048, 4096)
 TRT_COMMIT = "c25c23f71786bad54d192893d696ce8043426eca"
 TRT_VERSION = "1.3.0rc20"
+T512_CONTEXT = 4352
+T512_CHUNK_TOKENS = 512
+T512_ATTENTION = "VANILLA / Efficient SDPA (T512)"
 LLAMA_COMMIT = "9125a2ebe8e5a38f0f4232170c134a29ed730b66"
 
 
@@ -31,7 +34,7 @@ class Config:
     decode_tokens: int = 128
     warm_tokens: int = 16
     warm_seed: int = 2026
-    prefill_chunk_tokens: int = 512
+    prefill_chunk_tokens: int = T512_CHUNK_TOKENS
     export_mode: str = "metrics"
     compare_logits: bool = True
     profile_cuda: bool = False
@@ -40,9 +43,9 @@ class Config:
     llama_timeout: int = 1800
     pipeline_timeout: int = 14400
     cache_dir: Path = Path("/content/kv-cache-bridge-cache")
-    model_cache: Path = Path("/content/gemma4_trt_v2_lab")
+    model_cache: Path = Path("/content/trt-sm75")
     output_root: Path = Path("/content/gemma4_kv_quant_bench")
-    trt_env_dir: Path = Path("/content/trt-sm75-wheel-check/env")
+    trt_env_dir: Path = Path("/content/trt-sm75/env")
 
     def __post_init__(self):
         if not self.lengths or len(set(self.lengths)) != len(self.lengths) or not all(
@@ -56,8 +59,8 @@ class Config:
             raise ValueError("Logit comparisons require fp16 as the first format")
         if self.export_mode not in EXPORT_MODES:
             raise ValueError(f"Select an export mode from {EXPORT_MODES}")
-        if self.prefill_chunk_tokens not in (128, 256, 512):
-            raise ValueError("prefill_chunk_tokens must be 128, 256, or 512")
+        if self.prefill_chunk_tokens != T512_CHUNK_TOKENS:
+            raise ValueError("T512 requires a 512-token prefill budget")
         if not 1 <= self.decode_tokens <= 128 or self.repeats < 1 or self.warm_tokens < 1:
             raise ValueError("Set positive repeat and warmup counts and 1–128 decode steps")
 
