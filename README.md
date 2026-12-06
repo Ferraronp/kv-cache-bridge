@@ -10,6 +10,16 @@ English | [Русский](README.ru.md)
 
 > **Experimental branch for RTX 3060 (SM86) and L4 (SM89).** Full GPU runs on these cards are pending. The T4 benchmark is available on the [SM75 branch](https://github.com/Ferraronp/kv-cache-bridge/tree/sm75-t4-colab-single-gpu).
 
+## Resident FP8 experiment on L4
+
+[Open the L4 notebook](https://colab.research.google.com/github/Ferraronp/kv-cache-bridge/blob/l4-resident-kv-fp8/notebooks/Gemma4_L4_Resident_FP8.ipynb) or run `python -m colab_t4.resident` in a Linux CUDA 13 environment. Both models remain loaded during handoff. One TRT KV precision and one llama.cpp KV precision are active at a time.
+
+TRT stores KV in FP16 or unit-scale E4M3FN and computes attention in FP16. llama.cpp b13030 accepts FP16, F8_E4M3, Q8_0, Q4_0 and Q8 K / Q4 V. The default smoke covers 20 runs across lengths 82 and 512. The full preset uses seven lengths, five repeats and 128 decode steps.
+
+The llama.cpp reader reserves real KV slots and exports their device allocations via CUDA IPC. TRT maps the slots before prefill and copies or converts directly from the live pages on the final chunk. The receiver closes only after TRT has synchronized and released its mappings. There is no handoff arena or host KV staging. The report records handoff times, both-resident VRAM snapshots and teacher-forced logit differences against FP16→FP16. Backends still use their own inference workspaces.
+
+The first launch caches the patched llama.cpp adapter and uses the official CUDA 12.8 backend assets. A full GPU run is pending on L4. Available VRAM depends on model allocations, KV context and CUDA workspace.
+
 ## Motivation
 
 Prefill and decode have different computational characteristics. Prefill processes the input sequence in parallel, whereas autoregressive decode repeatedly processes new tokens and accesses model weights and cached attention state.

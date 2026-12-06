@@ -1,0 +1,138 @@
+"""Build the small resident-KV adapter against a pinned FP8-capable llama.cpp."""
+from hashlib import sha256
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+from .config import PROJECT_ROOT, environment
+from .cuda_assets import CudaRuntime, extract_once, fetch_release_archive, missing_libraries
+from .kv_device import C, Device
+from .kv_layout import ALIGNMENT, save_json
+from .resident_layout import TARGET_FORMATS
+
+LLAMA_REPO = "https://github.com/ggml-org/llama.cpp.git"
+TAG = "b13030"
+COMMIT = "a0292428f74eb01d5b2c8a79ef032afdbd43a4e0"
+STOCK_SHA = "f165ea262874f04445107bc6b5f4f2676cf825164faca924fe34863520ae31bb"
+CUDART_SHA = "fb1685d3949de1b767a4563029dd6079bf879851ebbd5aa30cd9b3a15a9aff45"
+
+
+def prepare_resident_cuda(run, trt_env, targets):
+    if run.sm != (8, 9):
+        raise RuntimeError("The resident FP8 experiment is configured for L4/SM89")
+    env = environment()
+    cache = run.config.cache_dir / "resident"
+    cache.mkdir(parents=True, exist_ok=True)
+    release = f"https://github.com/ggml-org/llama.cpp/releases/download/{TAG}"
+    base = f"llama-{TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz"
+    stock = cache / TAG
+    extract_once(fetch_release_archive(cache, base, STOCK_SHA, release=release), stock, STOCK_SHA)
+    backend, = stock.rglob("libggml-cuda.so")
+    stock_lib = backend.parent
+    prior = env.get("LD_LIBRARY_PATH", "")
+    env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (str(stock_lib), prior)))
+    cudart_dirs = []
+    if missing_libraries(backend, env):
+        cudart = cache / "cuda-12.8"
+        extract_once(fetch_release_archive(cache, "cudart-" + base, CUDART_SHA, release=release), cudart, CUDART_SHA)
+        cudart_dirs = sorted({str(p.parent) for p in cudart.rglob("libcu*.so.12")})
+
+    native = PROJECT_ROOT / "native"
+    inputs = ("patch_llama.py", "llama_reader.inc", "llama_bench.cpp", "kv_live.h",
+              "kv_cuda.cpp", "kv_cuda.h", "kv_quant.cu")
+    digest = sha256(COMMIT.encode() + b"".join((native / name).read_bytes() for name in inputs)).hexdigest()[:16]
+    output = cache / f"adapter-{digest}"
+    output.mkdir(parents=True, exist_ok=True)
+    bridge, runner, cubin = (output / name for name in ("libkv_cuda.so", "kv_llama", "kv_live_sm89.cubin"))
+    nvcc = Path(trt_env["CUDA_HOME"]) / "bin/nvcc"
+    compiler_env = dict(trt_env)
+    library_dirs = [str(output), str(stock_lib), *cudart_dirs]
+    env.update(LLAMA_KV_BACKEND_DIR=str(stock_lib), GGML_CUDA_DISABLE_GRAPHS="1", LLAMA_ATTN_ROT_DISABLE="1")
+    env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, [
+        *library_dirs, trt_env["LD_LIBRARY_PATH"], prior,
+    ]))
+    if not (output / "built").is_file():
+        source = output / "source"
+        if not source.exists():
+            run.logged("resident-llama-source", ["git", "clone", "--depth", "1", "--branch", TAG, LLAMA_REPO, source],
+                       env=env, timeout=600)
+        if subprocess.check_output(["git", "-C", source, "rev-parse", "HEAD"], text=True).strip() != COMMIT:
+            raise RuntimeError("Pinned llama.cpp source commit does not match")
+        run.logged("resident-llama-patch", [sys.executable, native / "patch_llama.py", source], env=env)
+        cmake = shutil.which("cmake", path=trt_env["PATH"])
+        if not cmake:
+            run.logged("resident-install-cmake", [run.config.trt_python, "-m", "pip", "install", "cmake"],
+                       env=trt_env, timeout=360)
+            cmake = str(run.config.trt_python.parent / "cmake")
+        build = output / "build"
+        run.logged("resident-cmake", [cmake, "-S", source, "-B", build, "-DCMAKE_BUILD_TYPE=Release",
+                   "-DBUILD_SHARED_LIBS=ON", "-DGGML_BACKEND_DL=ON", "-DGGML_CPU=OFF", "-DGGML_NATIVE=OFF",
+                   "-DGGML_OPENMP=OFF", "-DLLAMA_BUILD_COMMON=OFF", "-DLLAMA_BUILD_TESTS=OFF",
+                   "-DLLAMA_BUILD_EXAMPLES=OFF", "-DLLAMA_BUILD_TOOLS=OFF", "-DLLAMA_BUILD_SERVER=OFF",
+                   "-DLLAMA_BUILD_APP=OFF"], env=compiler_env, timeout=300)
+        run.logged("resident-build-libllama", [cmake, "--build", build, "--target", "llama", "--parallel", "2"],
+                   env=compiler_env, timeout=3600)
+        for name in (build / "bin").glob("libllama.so*"):
+            target = output / name.name
+            target.unlink(missing_ok=True)
+            if name.is_symlink():
+                target.symlink_to(os.readlink(name))
+            else:
+                shutil.copy2(name, target)
+        run.logged("resident-build-ipc", [nvcc, "-std=c++17", "-x", "cu", "-Xcompiler=-fPIC", "--shared",
+                   "--cudart=shared", "-arch=sm_89", native / "kv_cuda.cpp", "-ldl", "-o", bridge],
+                   env=compiler_env, timeout=300)
+        run.logged("resident-build-quant", [nvcc, "-std=c++17", "--cubin", "-arch=sm_89", "--fmad=false",
+                   native / "kv_quant.cu", "-o", cubin], env=compiler_env, timeout=300)
+        linker = [f"-Wl,-rpath-link,{path}" for path in [*library_dirs, *trt_env["LD_LIBRARY_PATH"].split(":")] if path]
+        run.logged("resident-build-runner", ["g++", "-std=c++17", "-O2", "-DKV_RESIDENT",
+                   "-I", source / "include", "-I", source / "ggml/include", native / "llama_bench.cpp",
+                   "-L", output, "-L", stock_lib, *linker, "-lllama", "-lkv_cuda", "-lggml", "-lggml-base", "-o", runner],
+                   env=env, timeout=300)
+        (output / "built").touch()
+    run.logged("resident-llama-libraries", ["ldd", "-r", runner], env=env, timeout=60)
+    unresolved = (run.output / "resident-llama-libraries.log").read_text()
+    if "not found" in unresolved or "undefined symbol" in unresolved:
+        raise RuntimeError("Unresolved resident adapter libraries. See resident-llama-libraries.log")
+    run.logged("resident-llama-backend", [runner, "--check-libraries"], env=env, timeout=80)
+    if "CUDA0" not in (run.output / "resident-llama-backend.log").read_text().split():
+        raise RuntimeError("CUDA backend did not register")
+    for name in targets:
+        run.logged(f"resident-flash-{name}", [runner, "--check-flash", *TARGET_FORMATS[name]], env=env, timeout=180)
+    run.logged("resident-fp8-roundtrip", [sys.executable, "-u", "-m", "colab_t4.resident_assets",
+               bridge, cubin, run.output / "fp8_roundtrip.json"], env=env, timeout=150)
+    run.json("llama_build.json", {"commit": COMMIT, "release": TAG, "stock_sha256": STOCK_SHA, "adapter": digest})
+    return CudaRuntime(bridge, runner, cubin, env, library_dirs)
+
+
+def fp8_roundtrip(library, cubin, output):
+    """Check the fused device conversion across all finite E4M3 bit patterns."""
+    import numpy as np
+
+    dev = Device(library)
+    dev.call("load_quant", os.fsencode(cubin))
+    codes = bytes(b for b in range(256) if b not in {0x7f, 0xff}) + b"\0\0"
+    values = []
+    for b in codes:
+        e, m = (b >> 3) & 15, b & 7
+        magnitude = (8 + m) * 2.0**(e - 10) if e else m / 512.0
+        values.append(-magnitude if b & 0x80 else magnitude)
+    expected = np.asarray(values, dtype="<f2").tobytes()
+    stats = {}
+    with TemporaryDirectory(prefix="kv-live-fp8-probe-") as tmp:
+        with dev.allocate(ALIGNMENT, Path(tmp) / "probe.handle") as device:
+            dev.call("upload_probe", device, C.create_string_buffer(codes), len(codes))
+            with dev.live_phase("probe_fp8_roundtrip", stats) as place:
+                place(device + 1024, device, len(codes), len(expected), 43, 1)
+                place(device + 2048, device + 1024, len(codes), len(codes), 1, 43)
+            if dev.download(device + 1024, len(expected)) != expected or dev.download(device + 2048, len(codes)) != codes:
+                raise RuntimeError("E4M3 device round-trip disagrees with the format reference")
+    save_json(output, {"status": "passed", "codes_checked": 254, **stats})
+
+
+if __name__ == "__main__":
+    bridge, cubin, report = map(Path, sys.argv[1:])
+    fp8_roundtrip(bridge, cubin, report)

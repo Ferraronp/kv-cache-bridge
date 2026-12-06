@@ -58,10 +58,10 @@ def quant_preflight(library, cubin, out):
 
 
 @contextmanager
-def llama_worker(args, log, timeout):
+def llama_worker(args, log, timeout, *, on_error=None, env=None):
     with log.open("w", encoding="utf-8") as stderr:
         proc = subprocess.Popen([str(x) for x in args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=stderr, text=True, bufsize=1, start_new_session=True)
+                                stderr=stderr, text=True, bufsize=1, start_new_session=True, env=env)
         replies = Queue()
 
         def read_stdout():
@@ -85,16 +85,24 @@ def llama_worker(args, log, timeout):
                 raise RuntimeError(f"{log.name}: expected {expected}, got {reply!r}\n{tail}")
             return reply.split(maxsplit=1)[1:]
 
+        def stop():
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+
+        receive.stop = stop
         try:
             yield receive
             proc.stdin.write("QUIT\n")
             proc.stdin.flush()
             if proc.wait(timeout=45):
-                raise RuntimeError(f"{log.name}: llama.cpp exited {proc.returncode}")
+                raise RuntimeError(f"{log.name}: worker exited {proc.returncode}")
+        except BaseException:
+            if on_error:
+                on_error()
+            raise
         finally:
-            if proc.poll() is None:
-                os.killpg(proc.pid, signal.SIGKILL)
-                proc.wait()
+            stop()
             proc.stdin.close()
             thread.join(timeout=3)
             proc.stdout.close()
@@ -161,6 +169,9 @@ def summarize(out, report):
                        trt_export_cuda_ms=result["trt_export_cuda_ms"],
                        prefill_chunks=result["trt_prefill_chunks"],
                        handoff_wall_ms=result["trt_export_wall_ms"] + result["placement_wall_ms"])
+            if "plan_wall_ms" in result:
+                row.update(plan_wall_ms=result["plan_wall_ms"], ipc_map_wall_ms=result["ipc_map_wall_ms"])
+                row["handoff_wall_ms"] += row["plan_wall_ms"] + row["ipc_map_wall_ms"]
             rows.append(row)
     if rows:
         with (out / "timings.csv").open("w", newline="") as file:

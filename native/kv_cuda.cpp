@@ -139,6 +139,7 @@ int kv_fill(void * ptr, int value, size_t bytes) {
 namespace {
 CUmodule quant_module{};
 CUfunction quant_kernel{};
+CUfunction live_kernel{};
 decltype(&cuLaunchKernel) launch_quant = nullptr;
 int check_driver(CUresult status) {
     if (status == CUDA_SUCCESS) return 0;
@@ -156,7 +157,9 @@ int kv_load_quant(const char * cubin) {
     launch_quant = reinterpret_cast<decltype(&cuLaunchKernel)>(dlsym(driver, "cuLaunchKernel"));
     if (!load || !get_function || !launch_quant) return fail("CUDA driver is missing module entry points");
     if (check_driver(load(&quant_module, cubin))) return 1;
-    return check_driver(get_function(&quant_kernel, quant_module, "kv_quantize_f16"));
+    if (check_driver(get_function(&quant_kernel, quant_module, "kv_quantize_f16"))) return 1;
+    get_function(&live_kernel, quant_module, "kv_live_convert");
+    return 0;
 }
 
 int kv_quant(void * phase, void * dst, const void * src, size_t values, int type) {
@@ -173,4 +176,37 @@ int kv_quant(void * phase, void * dst, const void * src, size_t values, int type
 int kv_upload_probe(void * dst, const void * host, size_t bytes) {
     if (device_ptr(dst)) return 1;
     return check(cudaMemcpy(dst, host, bytes, cudaMemcpyHostToDevice));
+}
+
+int kv_export_range(const void * ptr, size_t bytes, void * handle64, size_t * offset, size_t * capacity) {
+    if (!bytes || device_ptr(ptr)) return 1;
+    void * driver = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!driver) return fail(dlerror());
+    auto address_range = reinterpret_cast<decltype(&cuMemGetAddressRange)>(dlsym(driver, "cuMemGetAddressRange_v2"));
+    CUdeviceptr base = 0;
+    const auto address = reinterpret_cast<CUdeviceptr>(ptr);
+    const int result = address_range ? check_driver(address_range(&base, capacity, address))
+                                     : fail("CUDA driver is missing cuMemGetAddressRange_v2");
+    dlclose(driver);
+    if (result) return 1;
+    if (address < base || address - base > *capacity || bytes > *capacity - (address - base)) {
+        return fail("KV receive range is outside its CUDA allocation");
+    }
+    cudaIpcMemHandle_t handle{};
+    TRY_CUDA(cudaIpcGetMemHandle(&handle, reinterpret_cast<void *>(base)));
+    std::memcpy(handle64, &handle, sizeof(handle));
+    *offset = address - base;
+    return 0;
+}
+
+int kv_convert_live(void * phase, void * dst, const void * src, size_t values, int src_type, int dst_type) {
+    if (!live_kernel || !values || values % 32 || values / 32 > INT_MAX ||
+            (src_type != 1 && src_type != 43) || (dst_type != 1 && dst_type != 43 && dst_type != 8 && dst_type != 2)) {
+        return fail("Invalid live GPU KV conversion request");
+    }
+    if (device_ptr(dst) || device_ptr(src)) return 1;
+    int blocks = static_cast<int>(values / 32);
+    void * args[] = {&src, &dst, &blocks, &src_type, &dst_type};
+    return check_driver(launch_quant(live_kernel, (blocks + 127) / 128, 1, 1, 128, 1, 1, 0,
+                                    static_cast<Phase *>(phase)->stream, args, nullptr));
 }

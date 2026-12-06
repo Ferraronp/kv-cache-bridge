@@ -17,11 +17,19 @@ outdir = Path(sys.argv[1])
 outdir.mkdir(parents=True, exist_ok=True)
 model_dir = sys.argv[2]
 cfg = json.loads(Path(sys.argv[3]).read_text())
+resident = cfg.get("resident", False)
+source_format = cfg.get("source_format", "fp16")
+if source_format not in {"fp16", "fp8"} or (source_format == "fp8" and not resident):
+    raise ValueError("FP8 KV requires resident mode")
+if resident:
+    # Leave stdout exclusively for control replies, including when native code logs.
+    protocol = os.fdopen(os.dup(sys.stdout.fileno()), "w", buffering=1)
+    os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
 os.environ.update(TLLM_WORKER_USE_SINGLE_PROCESS="1", TRTLLM_SKIP_KV_CACHE_ESTIMATION="1",
                   TRT_LLM_DISABLE_LOAD_WEIGHTS_IN_PARALLEL="1", PYTORCH_ALLOC_CONF="expandable_segments:True")
 status = {
     "stage": "begin", "backend": "VANILLA", "profile": "sm86-sm89", "model_dir": model_dir,
-    "kv_cache_dtype": "float16", "attention_implementation": T512_ATTENTION,
+    "kv_cache_dtype": source_format, "fp8_scale": 1.0 if source_format == "fp8" else None, "attention_implementation": T512_ATTENTION,
     "max_num_tokens": T512_CHUNK_TOKENS, "context": T512_CONTEXT, "chunked_prefill": True,
     "cache_prefill_masks": True, "skip_multitoken_finite_check": True,
     "single_token_attention": "Math SDPA", "rmsnorm": "fused Triton FP16", "gelu": "PyTorch tanh",
@@ -45,6 +53,7 @@ try:
 
     from . import v2_sdpa_bridge as bridge
     from .t512_rmsnorm import FusedRMSNorm
+    from .resident_layout import SOURCE_TYPES, open_receive_plan, plan_page_writes, prompt_ids
 
     if cfg["prefill_chunk_tokens"] != T512_CHUNK_TOKENS or any(
         case["length"] + 1 > T512_CONTEXT for case in cfg["cases"]
@@ -98,13 +107,16 @@ try:
     write("run_status.json", status)
     print("Loading T512", model_dir, flush=True)
     t0 = time.perf_counter()
+    source_dtype = torch.float8_e4m3fn if source_format == "fp8" else torch.float16
     llm = LLM(
         model=model_dir, backend="pytorch", dtype="float16", tensor_parallel_size=1,
         max_batch_size=1, max_seq_len=T512_CONTEXT, max_num_tokens=T512_CHUNK_TOKENS,
         enable_chunked_prefill=True,
         kv_cache_config=KvCacheConfig(
             use_kv_cache_manager_v2=True, enable_block_reuse=False, host_cache_size=0,
-            free_gpu_memory_fraction=cfg["kv_pool_fraction"], dtype="auto",
+            free_gpu_memory_fraction=cfg["kv_pool_fraction"],
+            max_tokens=T512_CONTEXT + SWA_WINDOW if resident else None,
+            dtype="fp8" if source_format == "fp8" else "auto",
         ),
         attn_backend="VANILLA", cuda_graph_config=None, torch_compile_config=None,
         disable_overlap_scheduler=True, sampler_type="TorchSampler", trust_remote_code=False,
@@ -114,7 +126,6 @@ try:
     write("run_status.json", status)
     print("Model loaded in", status["load_s"], "s", flush=True)
 
-    from .gemma_ipc_prompt import SAVED_PROMPT_IDS
     from .kv_device import Device
     dev = Device(cfg["bridge"])
     if dev.uuid != cfg["uuid"]:
@@ -140,14 +151,6 @@ try:
     original_forward = gm.Gemma4ForCausalLM.forward
     shared_sources = {}
 
-    def prompt_ids(n):
-        seed = SAVED_PROMPT_IDS
-        body = seed[4:-5]
-        extra = n - len(seed)
-        if extra < 0:
-            raise ValueError("Use a length of at least 82 tokens for this benchmark")
-        return seed[:-5] + (body * (extra // len(body) + 1))[:extra] + seed[-5:]
-
     def check_model_layout(model):
         if model.embed_tokens_per_layer.weight.device.type != "cpu":
             raise RuntimeError("T512 PLE weights lost CPU residency")
@@ -169,20 +172,23 @@ try:
         return sources
 
     def capture_pages(meta, destination, n, range_name):
-        offsets, payload_bytes = export_layout(n)
+        offsets, fp16_bytes = export_layout(n)
+        elem_size = 1 if source_format == "fp8" else 2
+        payload_bytes = fp16_bytes // 2 * elem_size
         manager = getattr(meta, "kv_cache_manager", None)
         reqs = getattr(meta, "request_ids", None)
         if not isinstance(manager, KVCacheManagerV2) or reqs is None or len(reqs) != 1:
             raise RuntimeError("Expected one active KVCacheManagerV2 request")
         page_size = int(manager.tokens_per_block)
         sections = []
+        pages = {}
         entries = []
         for layer in range(writer_count):
             buf = manager.get_buffers(layer, kv_layout="NHD")
             expected = (2, page_size, 2, row_bytes(layer) // 4)
-            if (buf is None or buf.device != torch.device("cuda:0") or buf.dtype != torch.float16
+            if (buf is None or buf.device != torch.device("cuda:0") or buf.dtype != source_dtype
                     or tuple(buf.shape[1:]) != expected):
-                raise RuntimeError(f"Layer {layer}: expected CUDA FP16 NHD pages with shape [*, {expected}]")
+                raise RuntimeError(f"Layer {layer}: expected CUDA {source_dtype} NHD pages with shape [*, {expected}]")
             start = position_start(layer, n)
             page_ids = manager.get_batch_cache_indices([reqs[0]], layer_idx=layer)[0]
             spans = page_spans(page_ids, start, n, page_size, buf.shape[0], layer)
@@ -192,19 +198,37 @@ try:
                     if not view.is_contiguous():
                         raise RuntimeError(f"Layer {layer}: NHD page rows are not contiguous")
                     width = row_bytes(layer)
-                    sections.append((destination + offsets[layer, kind] + (first_pos - start) * width,
-                                     view.data_ptr(), count * width))
+                    if resident:
+                        pages.setdefault((layer, kind_index), []).append((first_pos, count, view.data_ptr(), elem_size))
+                    else:
+                        sections.append((destination + offsets[layer, kind] + (first_pos - start) * width,
+                                         view.data_ptr(), count * width))
             entries.append({"layer": layer, "attention_type": layers[layer],
                             "positions_start": start, "positions_count": n - start,
                             "page_ids": [pid for pid, _, _, _ in spans], "physical_view_shape": list(buf.shape)})
         export_time = {}
-        with dev.phase(range_name, export_time) as copy:
-            for dst, src, size in sections:
-                copy(dst, src, size)
-        return {"manager_type": type(manager).__name__, "layout_used": "NHD", "runtime_kv_dtype": "torch.float16",
+        copies = kernels = 0
+        target_bytes = payload_bytes
+        if resident:
+            commands = plan_page_writes(destination, pages, n)
+            src_type = SOURCE_TYPES[source_format]
+            target_bytes = 0
+            with dev.live_phase(range_name, export_time) as place:
+                for dst, src, values, size, dst_type in commands:
+                    place(dst, src, values, size, src_type, dst_type)
+                    copies += src_type == dst_type
+                    kernels += src_type != dst_type
+                    target_bytes += size
+        else:
+            with dev.phase(range_name, export_time) as copy:
+                for dst, src, size in sections:
+                    copy(dst, src, size)
+            copies = len(sections)
+        return {"manager_type": type(manager).__name__, "layout_used": "NHD", "runtime_kv_dtype": str(source_dtype),
                 "n_valid_tokens": n, "layers": entries, "tokens_per_block": page_size,
                 "layer_to_source": shared_sources,
-                "export": {**export_time, "bytes": payload_bytes, "d2d_copies": len(sections)}}
+                "export": {**export_time, "bytes": payload_bytes, "target_bytes": target_bytes,
+                           "d2d_copies": copies, "conversion_kernels": kernels}}
 
 
     active = None
@@ -242,33 +266,58 @@ try:
         record["prefill_chunks"].append({"start": begin, "stop": end_pos, "wall_ms": wall_ms, "cuda_event_ms": gpu_ms})
         record["processed"] = end_pos
         if end_pos == len(ids):
-            record["snapshot"] = capture_pages(meta, destination, len(ids), f"kv_trt_export/{case['id']}")
+            record["snapshot"] = capture_pages(meta, destination, len(ids), f"{'kv_live_place' if resident else 'kv_trt_export'}/{case['id']}")
         return logits
 
-    records = []
-    with dev.opened(cfg["ipc_a"], cfg["uuid"]) as a:
-        gm.Gemma4ForCausalLM.forward = timed_forward
-        try:
-            for case in cfg["cases"]:
-                if case["offset"] < 0 or case["offset"] + case["bytes"] > cfg["capacity"]:
-                    raise ValueError("TRT arena slot is outside the allocation")
-                ids = prompt_ids(case["length"])
-                record = {**case, "prompt_ids": ids, "processed": 0, "prefill_chunks": []}
-                active = (case, ids, a + case["offset"], record)
-                before = time.perf_counter()
-                result = llm.generate(ids, SamplingParams(max_tokens=1, temperature=0), use_tqdm=False)
-                record["request_first_token_wall_ms"] = (time.perf_counter() - before) * 1000
-                output = result.outputs[0]
-                if "snapshot" not in record or len(output.token_ids) != 1 or list(result.prompt_token_ids) != ids:
-                    raise RuntimeError(f"{case['id']}: expected one snapshot and one generated token")
-                record.update(first_token=int(output.token_ids[0]), first_token_text=output.text,
-                              prefill_model_wall_ms=sum(x["wall_ms"] for x in record["prefill_chunks"]),
-                              prefill_cuda_event_ms=sum(x["cuda_event_ms"] for x in record["prefill_chunks"]))
-                records.append(record)
-                write("captures.json", records)
-                print(f"{case['id']}: full prefill, KV exported", flush=True)
-        finally:
-            gm.Gemma4ForCausalLM.forward = original_forward
+    def prefill(case, destination):
+        global active
+        ids = prompt_ids(case["length"])
+        record = {**case, "prompt_ids": ids, "processed": 0, "prefill_chunks": []}
+        active = (case, ids, destination, record)
+        before = time.perf_counter()
+        result = llm.generate(ids, SamplingParams(max_tokens=1, temperature=0), use_tqdm=False)
+        record["request_first_token_wall_ms"] = (time.perf_counter() - before) * 1000
+        output = result.outputs[0]
+        if "snapshot" not in record or len(output.token_ids) != 1 or list(result.prompt_token_ids) != ids:
+            raise RuntimeError(f"{case['id']}: expected one KV placement and one generated token")
+        record.update(first_token=int(output.token_ids[0]), first_token_text=output.text,
+                      prefill_model_wall_ms=sum(x["wall_ms"] for x in record["prefill_chunks"]),
+                      prefill_cuda_event_ms=sum(x["cuda_event_ms"] for x in record["prefill_chunks"]))
+        active = None
+        return record
+
+    gm.Gemma4ForCausalLM.forward = timed_forward
+    try:
+        if resident:
+            dev.call("load_quant", os.fsencode(cfg["cubin"]))
+            control = Path(cfg["control"])
+            print("READY", flush=True, file=protocol)
+            for line in sys.stdin:
+                command = line.strip()
+                if command == "QUIT":
+                    break
+                if command != "PREFILL":
+                    raise ValueError(f"Unknown resident TRT command: {command}")
+                case = json.loads((control / "live_case.json").read_text())
+                map_start = time.perf_counter()
+                with open_receive_plan(dev, control / "receive.bin", case["length"], case.pop("pair")) as destinations:
+                    map_ms = (time.perf_counter() - map_start) * 1000
+                    result = prefill(case, destinations)
+                    close_start = time.perf_counter()
+                result["ipc_map_wall_ms"] = map_ms + (time.perf_counter() - close_start) * 1000
+                save_json(control / "trt_result.json", result)
+                print("PLACED", flush=True, file=protocol)
+        else:
+            records = []
+            with dev.opened(cfg["ipc_a"], cfg["uuid"]) as a:
+                for case in cfg["cases"]:
+                    if case["offset"] < 0 or case["offset"] + case["bytes"] > cfg["capacity"]:
+                        raise ValueError("TRT arena slot is outside the allocation")
+                    records.append(prefill(case, a + case["offset"]))
+                    write("captures.json", records)
+                    print(f"{case['id']}: full prefill, KV exported", flush=True)
+    finally:
+        gm.Gemma4ForCausalLM.forward = original_forward
     status.update(stage="finished", status="cache_snapshot_ok", mask_cache=bridge.mask_cache_stats(),
                   rmsnorm_fused_calls=norm.calls)
     write("run_status.json", status)

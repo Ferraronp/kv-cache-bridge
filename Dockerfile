@@ -7,3 +7,4 @@ ENV KV_BRIDGE_LOCAL=1 \
 COPY colab_t4/ /opt/kv-cache-bridge/colab_t4/
 COPY assets/ /opt/kv-cache-bridge/assets/
 COPY notebooks/ /opt/kv-cache-bridge/notebooks/
+COPY native/ /opt/kv-cache-bridge/native/

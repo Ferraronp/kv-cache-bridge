@@ -48,13 +48,16 @@ struct Placement {
     size_t block_bytes() const {
         switch (dtype) {
         case GGML_TYPE_F16: return 2;
+#ifdef KV_RESIDENT
+        case GGML_TYPE_F8_E4M3: return 1;
+#endif
         case GGML_TYPE_Q8_0: return 34;
         case GGML_TYPE_Q4_0: return 18;
         default: throw std::runtime_error("Unknown A-to-KV placement type");
         }
     }
 
-    size_t block_values() const { return dtype == GGML_TYPE_F16 ? 1 : 32; }
+    size_t block_values() const { return ggml_blck_size(static_cast<ggml_type>(dtype)); }
 };
 static_assert(sizeof(Placement) == 16);
 
@@ -114,6 +117,10 @@ struct Input {
         require(used_src == source_bytes && used_dst == target_bytes, "Incomplete placement coverage");
     }
 };
+
+#ifdef KV_RESIDENT
+#include "kv_live.h"
+#endif
 
 struct Mapping {
     void * ptr{};
@@ -195,6 +202,9 @@ void load_backends() {
 
 ggml_type cache_type(const std::string & name) {
     if (name == "f16") return GGML_TYPE_F16;
+#ifdef KV_RESIDENT
+    if (name == "f8_e4m3") return GGML_TYPE_F8_E4M3;
+#endif
     if (name == "q8_0") return GGML_TYPE_Q8_0;
     if (name == "q4_0") return GGML_TYPE_Q4_0;
     throw std::runtime_error("Unknown cache type " + name);
@@ -306,7 +316,7 @@ double warmup(llama_context * ctx, const llama_vocab * vocab, const Path & path,
     return elapsed;
 }
 
-void decode_request(llama_context * ctx, const llama_vocab * vocab, const Mapping & mapping,
+void decode_request(llama_context * ctx, const llama_vocab * vocab, const Mapping * mapping,
                     const Path & dir, int context, int steps, size_t arena_bytes,
                     const std::string & command) {
     const bool diagnostic = command == "DIAG";
@@ -320,18 +330,23 @@ void decode_request(llama_context * ctx, const llama_vocab * vocab, const Mappin
     for (auto id : input.forced) valid_token(vocab, id);
     valid_token(vocab, input.seed);
 
-    require(input.arena_offset <= arena_bytes && input.source_bytes <= arena_bytes - input.arena_offset,
-            "FP16 source slot exceeds the CUDA IPC allocation");
     const auto placement_start = Clock::now();
     float gpu_ms = 0;
-    const auto * src = static_cast<const uint8_t *>(mapping.ptr) + input.arena_offset;
-    const char * range = dump ? "kv_archive_place" : diagnostic ? "kv_diag_place" : "kv_llama_place";
-    DirectPlacement placement{nullptr, src, input, range};
-    const bool restored = llama_state_seq_external(ctx, 0, input.metadata.data(), input.metadata.size(),
-                                                    input.target_bytes, DirectPlacement::run, &placement);
-    if (placement.phase) cuda_check(kv_end(placement.phase, &gpu_ms));
-    require(restored && placement.written == input.target_bytes && placement.section == kv_sections,
-            "Direct placement into the live llama.cpp KV tensors failed");
+    size_t copies = 0, kernels = 0;
+    if (mapping) {
+        require(input.arena_offset <= arena_bytes && input.source_bytes <= arena_bytes - input.arena_offset,
+                "FP16 source slot exceeds the CUDA IPC allocation");
+        const auto * src = static_cast<const uint8_t *>(mapping->ptr) + input.arena_offset;
+        const char * range = dump ? "kv_archive_place" : diagnostic ? "kv_diag_place" : "kv_llama_place";
+        DirectPlacement placement{nullptr, src, input, range};
+        const bool restored = llama_state_seq_external(ctx, 0, input.metadata.data(), input.metadata.size(),
+                                                        input.target_bytes, DirectPlacement::run, &placement);
+        if (placement.phase) cuda_check(kv_end(placement.phase, &gpu_ms));
+        require(restored && placement.written == input.target_bytes && placement.section == kv_sections,
+                "Direct placement into the live llama.cpp KV tensors failed");
+        copies = placement.copies;
+        kernels = placement.kernels;
+    }
     auto mem = llama_get_memory(ctx);
     require(llama_memory_seq_pos_min(mem, 0) == input.swa_first && llama_memory_seq_pos_max(mem, 0) == n - 1,
             "Restored SWA position range disagrees with the prompt");
@@ -383,10 +398,10 @@ void decode_request(llama_context * ctx, const llama_vocab * vocab, const Mappin
         << "{\"placement_wall_ms\":" << placement_ms
         << ",\"placement_cuda_event_ms\":" << gpu_ms
         << ",\"source_kv_bytes\":" << input.source_bytes
-        << ",\"placement_payload_bytes\":" << placement.written
-        << ",\"placement_copy_count\":" << placement.copies
-        << ",\"placement_quant_kernels\":" << placement.kernels
-        << ",\"quant_gpu_ms\":" << (placement.kernels ? gpu_ms : 0.0f)
+        << ",\"placement_payload_bytes\":" << input.target_bytes
+        << ",\"placement_copy_count\":" << copies
+        << ",\"placement_quant_kernels\":" << kernels
+        << ",\"quant_gpu_ms\":" << (kernels ? gpu_ms : 0.0f)
         << ",\"swa_first_position\":" << input.swa_first
         << ",\"prompt_tokens_reused\":" << n
         << ",\"prompt_tokens_recomputed\":0"
@@ -461,8 +476,17 @@ int main(int argc, char ** argv) try {
         llama_init_from_model(model.get(), cp), llama_free);
     require(ctx != nullptr, "Could not initialize llama.cpp context");
     llama_synchronize(ctx.get());
-    Mapping mapping(argv[3]);
-    if (cp.type_k != GGML_TYPE_F16 || cp.type_v != GGML_TYPE_F16) cuda_check(kv_load_quant(argv[12]));
+    std::unique_ptr<Mapping> mapping;
+#ifdef KV_RESIDENT
+    const bool resident = std::strcmp(argv[3], "-") == 0;
+    std::unique_ptr<Input> pending;
+#else
+    const bool resident = false;
+#endif
+    if (!resident) {
+        mapping = std::make_unique<Mapping>(argv[3]);
+        if (cp.type_k != GGML_TYPE_F16 || cp.type_v != GGML_TYPE_F16) cuda_check(kv_load_quant(argv[12]));
+    }
     const double load_ms = ms(load_start);
 
     std::cout << "READY " << load_ms << std::endl;
@@ -473,14 +497,40 @@ int main(int argc, char ** argv) try {
             const double elapsed = warmup(ctx.get(), vocab, dir / "warm.ids", warm_steps, seed);
             std::cout << "WARM " << elapsed << std::endl;
         } else if (cmd == "CLEAR") {
+#ifdef KV_RESIDENT
+            pending.reset();
+#endif
             const auto start = Clock::now();
             llama_synchronize(ctx.get());
             llama_memory_clear(llama_get_memory(ctx.get()), true);
             llama_synchronize(ctx.get());
             require(llama_memory_seq_pos_max(llama_get_memory(ctx.get()), 0) == -1, "KV clear left occupied positions");
             std::cout << "CLEAR " << ms(start) << std::endl;
+#ifdef KV_RESIDENT
+        } else if (cmd == "PLAN") {
+            require(resident && !pending, "Receive slot already prepared");
+            const auto begin = Clock::now();
+            pending = std::make_unique<Input>(dir / "request.bin");
+            require(pending->prompt.size() + steps <= static_cast<size_t>(context), "Prompt exceeds context");
+            llama_synchronize(ctx.get());
+            ReceivePlan plan(dir / "receive.bin");
+            require(llama_state_seq_external(ctx.get(), 0, pending->metadata.data(), pending->metadata.size(),
+                        pending->target_bytes, ReceivePlan::export_slot, &plan) && plan.written == pending->target_bytes,
+                    "Failed to expose llama.cpp's working KV allocation");
+            plan.file.close();
+            require(plan.file.good(), "Could not write receive metadata");
+            std::cout << "PLANNED " << ms(begin) << std::endl;
+#endif
         } else if (cmd == "RUN" || cmd == "DIAG" || cmd == "DUMP") {
-            decode_request(ctx.get(), vocab, mapping, dir, context, steps, arena_bytes, cmd);
+#ifdef KV_RESIDENT
+            if (resident) {
+                const Input ready(dir / "request.bin");
+                require(pending && ready.prompt == pending->prompt && ready.metadata == pending->metadata &&
+                        ready.target_bytes == pending->target_bytes, "Live placement does not match the prepared slot");
+                pending.reset();
+            }
+#endif
+            decode_request(ctx.get(), vocab, mapping.get(), dir, context, steps, arena_bytes, cmd);
             std::cout << (cmd == "DUMP" ? "DUMPED" : "DONE") << std::endl;
         } else {
             throw std::runtime_error("Invalid runner command");

@@ -5,7 +5,7 @@ from .kv_layout import ALIGNMENT, GLOBAL, SWA, KINDS, export_layout, position_st
 
 FORMATS = {"fp16": ("f16", "f16"), "q8_0": ("q8_0", "q8_0"),
            "q4_0": ("q4_0", "q4_0"), "q8k_q4v": ("q8_0", "q4_0")}
-TYPE = {"f16": (1, 1, 2), "q4_0": (2, 32, 18), "q8_0": (8, 32, 34)}
+TYPE = {"f16": (1, 1, 2), "q4_0": (2, 32, 18), "q8_0": (8, 32, 34), "f8_e4m3": (43, 1, 1)}
 EXPORT_MODES = ("metrics", "sample", "full")
 
 

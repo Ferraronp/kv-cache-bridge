@@ -113,8 +113,9 @@ def v2_sdpa_forward(self, q, k, v, metadata, forward_args):
     blk = int(manager.tokens_per_block)
     if buffer is None or buffer.ndim != 5 or buffer.shape[1] != 2 or buffer.shape[2] != blk:
         raise RuntimeError(f"Layer {index}: unexpected V2 NHD buffer shape {getattr(buffer, 'shape', None)}")
-    if buffer.dtype != torch.float16:
-        raise RuntimeError(f"Layer {index}: bridge requires FP16 KV, got {buffer.dtype}")
+    fp8 = buffer.dtype == torch.float8_e4m3fn
+    if buffer.dtype != torch.float16 and not fp8:
+        raise RuntimeError(f"Layer {index}: expected FP16 or E4M3FN pages, got {buffer.dtype}")
     if buffer.shape[-2:] != (self.num_kv_heads, self.head_dim):
         raise RuntimeError(
             f"Layer {index}: KV shape mismatch {tuple(buffer.shape[-2:])} "
@@ -151,12 +152,17 @@ def v2_sdpa_forward(self, q, k, v, metadata, forward_args):
             part_v = v[kv_offset:kv_offset+nq].reshape(nq, self.num_kv_heads, self.head_dim)
             if len(part_k) != nq or len(part_v) != nq:
                 raise RuntimeError("K/V length differs from Q length")
-            _write_pages(buffer, ids, past, part_k, part_v, blk, index)
+            if fp8:
+                # Experimental unit-scale E4M3FN storage. Attention remains FP16.
+                part_k, part_v = (x.clamp(-448, 448).to(buffer.dtype).view(torch.uint8) for x in (part_k, part_v))
+            _write_pages(buffer.view(torch.uint8) if fp8 else buffer, ids, past, part_k, part_v, blk, index)
         # Shared KV layers have no K/V input. The target source layer was
         # executed earlier and its current-token KV is already in this pool.
         total = past + nq
         first_key = max(0, past + 1 - window) if window is not None else 0
-        key, value = _read_pages(buffer, ids, total, blk, index, start=first_key)
+        key, value = _read_pages(buffer.view(torch.uint8) if fp8 else buffer, ids, total, blk, index, start=first_key)
+        if fp8:
+            key, value = (x.view(buffer.dtype).to(part_q.dtype) for x in (key, value))
         if nq == 1 and not (torch.isfinite(key).all() and torch.isfinite(value).all()):
             raise RuntimeError(f"Layer {index}: nonfinite KV after page read")
         if key.dtype != part_q.dtype or value.dtype != part_q.dtype:

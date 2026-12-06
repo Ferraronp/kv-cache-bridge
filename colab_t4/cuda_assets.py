@@ -29,7 +29,7 @@ class CudaRuntime:
     library_dirs: list[str]
 
 
-def fetch_release_archive(cache, name, digest):
+def fetch_release_archive(cache, name, digest, *, release=RELEASE):
     archive = cache / "archives" / name
     archive.parent.mkdir(parents=True, exist_ok=True)
     if archive.is_file() and sha256(archive) == digest:
@@ -37,7 +37,7 @@ def fetch_release_archive(cache, name, digest):
         return archive
     pending = archive.with_suffix(".partial")
     try:
-        request = urllib.request.Request(f"{RELEASE}/{name}", headers={"User-Agent": "KV-Cache-Bridge-Colab"})
+        request = urllib.request.Request(f"{release}/{name}", headers={"User-Agent": "KV-Cache-Bridge-Colab"})
         print("Downloading:", archive.name, flush=True)
         with urllib.request.urlopen(request, timeout=180) as response, pending.open("wb") as target:
             shutil.copyfileobj(response, target, length=8 * 1024**2)
