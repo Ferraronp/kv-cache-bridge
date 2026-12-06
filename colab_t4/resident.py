@@ -10,7 +10,6 @@ import traceback
 from .bench_layout import make_control, token_file
 from .config import Config, LONG_LENGTHS, Run
 from .ipc_util import read_json, snapshot_vram
-from .kv_device import Device
 from .kv_layout import export_layout, save_json
 from .models import prepare_models
 from .resident_assets import prepare_resident_cuda
@@ -106,13 +105,15 @@ def run_resident(run, cuda, trt_env, models, sources, targets):
         raise ValueError("Select distinct llama.cpp target formats")
     if cfg.export_mode != "metrics" or (cfg.compare_logits and (sources[0], targets[0]) != ("fp16", "fp16")):
         raise ValueError("Use metrics export, with FP16→FP16 first when comparing logits")
-    dev = Device(cuda.bridge)
+    # The preflight process loads the CUDA runtime with the prepared library path.
+    # The notebook kernel needs only this metadata and can leave VRAM to the workers.
+    device = read_json(run.output / "fp8_roundtrip.json")["cuda"]
     trt_env = dict(trt_env, LD_LIBRARY_PATH=os.pathsep.join([trt_env["LD_LIBRARY_PATH"], *cuda.library_dirs]))
     cases = [{"id": f"n{n}-r{r}", "length": n, "repeat": r}
              for n in cfg.lengths for r in range(1, cfg.repeats + 1)]
-    report = {"status": "started", "uuid": dev.uuid, "transport": "llama_working_kv_cuda_ipc",
+    report = {"status": "started", "uuid": device["uuid"], "transport": "llama_working_kv_cuda_ipc",
               "both_resident": False, "arena_bytes": 0, "fp8_scale": 1.0, "trt_attention_compute": "fp16_sdpa",
-              "formats": {}, "vram": [], "cuda": dev.versions,
+              "formats": {}, "vram": [], "cuda": device,
               "expected_runs": len(cases) * len(sources) * len(targets)}
     report_path = run.output / "run_report.json"
     start = perf_counter()
@@ -124,7 +125,7 @@ def run_resident(run, cuda, trt_env, models, sources, targets):
                 output = run.output / f"trt-{source}"
                 worker_config = tmp / "trt.json"
                 save_json(worker_config, {"resident": True, "source_format": source, "control": str(tmp),
-                          "cases": cases, "uuid": dev.uuid, "bridge": str(cuda.bridge), "cubin": str(cuda.cubin),
+                          "cases": cases, "uuid": device["uuid"], "bridge": str(cuda.bridge), "cubin": str(cuda.cubin),
                           "warm_seed": cfg.warm_seed, "kv_pool_fraction": cfg.kv_pool_fraction,
                           "prefill_chunk_tokens": cfg.prefill_chunk_tokens})
                 args = [cfg.trt_python, "-u", "-m", "colab_t4.trt_batch", output, models.trt, worker_config]

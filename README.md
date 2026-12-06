@@ -18,7 +18,7 @@ TRT stores KV in FP16 or unit-scale E4M3FN and computes attention in FP16. llama
 
 The llama.cpp reader reserves real KV slots and exports their device allocations via CUDA IPC. TRT maps the slots before prefill and copies or converts directly from the live pages on the final chunk. The receiver closes only after TRT has synchronized and released its mappings. There is no handoff arena or host KV staging. The report records handoff times, both-resident VRAM snapshots and teacher-forced logit differences against FP16→FP16. Backends still use their own inference workspaces.
 
-The first launch caches the patched llama.cpp adapter and uses the official CUDA 12.8 backend assets. A full GPU run is pending on L4. Available VRAM depends on model allocations, KV context and CUDA workspace.
+The first launch caches the patched llama.cpp adapter and uses the official CUDA 12.8 backend assets. Before loading weights, the preflight checks an FP8 round-trip and a device-to-device copy at a nonzero offset in another process's CUDA allocation. A full GPU run is pending on L4. Available VRAM depends on model allocations, KV context and CUDA workspace.
 
 ## Motivation
 

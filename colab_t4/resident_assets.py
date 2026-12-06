@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from .config import PROJECT_ROOT, environment
 from .cuda_assets import CudaRuntime, extract_once, fetch_release_archive, missing_libraries
 from .kv_device import C, Device
+from .ipc_util import read_json
 from .kv_layout import ALIGNMENT, save_json
 from .resident_layout import TARGET_FORMATS
 
@@ -108,31 +109,64 @@ def prepare_resident_cuda(run, trt_env, targets):
     return CudaRuntime(bridge, runner, cubin, env, library_dirs)
 
 
-def fp8_roundtrip(library, cubin, output):
-    """Check the fused device conversion across all finite E4M3 bit patterns."""
-    import numpy as np
+PROBE_CODES = bytes(b for b in range(256) if b not in {0x7f, 0xff}) + b"\0\0"
+PROBE_OFFSET = 1024
+PROBE_SIZE = 4 * len(PROBE_CODES)
+PROBE_SENTINEL = b"\xa5"
+
+
+def write_probe(library, cubin, directory, uuid, offset):
+    """Write fused conversions and a copy to another process's CUDA allocation."""
+    from .bench_layout import TYPE
 
     dev = Device(library)
     dev.call("load_quant", os.fsencode(cubin))
-    codes = bytes(b for b in range(256) if b not in {0x7f, 0xff}) + b"\0\0"
+    fp8, fp16 = TYPE["f8_e4m3"][0], TYPE["f16"][0]
+    count = len(PROBE_CODES)
+    metrics = {}
+    with dev.allocate(ALIGNMENT, directory / "source.handle") as source:
+        dev.call("upload_probe", source, C.create_string_buffer(PROBE_CODES), count)
+        with dev.opened(directory / "receive.handle", uuid) as destination:
+            destination += offset
+            with dev.live_phase("probe_fp8_ipc", metrics) as place:
+                place(destination, source, count, 2 * count, fp8, fp16)
+                place(destination + 2 * count, destination, count, count, fp16, fp8)
+                place(destination + 3 * count, source, count, count, fp8, fp8)
+    save_json(directory / "writer.json", metrics)
+
+
+def fp8_roundtrip(library, cubin, output):
+    """Check cross-process placement and all finite E4M3 bit patterns."""
+    import struct
+
+    dev = Device(library)
     values = []
-    for b in codes:
+    for b in PROBE_CODES:
         e, m = (b >> 3) & 15, b & 7
         magnitude = (8 + m) * 2.0**(e - 10) if e else m / 512.0
         values.append(-magnitude if b & 0x80 else magnitude)
-    expected = np.asarray(values, dtype="<f2").tobytes()
-    stats = {}
+    expected = PROBE_SENTINEL + struct.pack(f"<{len(values)}e", *values) + PROBE_CODES * 2 + PROBE_SENTINEL
     with TemporaryDirectory(prefix="kv-live-fp8-probe-") as tmp:
-        with dev.allocate(ALIGNMENT, Path(tmp) / "probe.handle") as device:
-            dev.call("upload_probe", device, C.create_string_buffer(codes), len(codes))
-            with dev.live_phase("probe_fp8_roundtrip", stats) as place:
-                place(device + 1024, device, len(codes), len(expected), 43, 1)
-                place(device + 2048, device + 1024, len(codes), len(codes), 1, 43)
-            if dev.download(device + 1024, len(expected)) != expected or dev.download(device + 2048, len(codes)) != codes:
-                raise RuntimeError("E4M3 device round-trip disagrees with the format reference")
-    save_json(output, {"status": "passed", "codes_checked": 254, **stats})
+        directory = Path(tmp)
+        with dev.allocate(ALIGNMENT, directory / "allocation.handle") as device:
+            dev.call("fill", device + PROBE_OFFSET - 1, PROBE_SENTINEL[0], len(expected))
+            handle, offset, capacity = dev.export_range(device + PROBE_OFFSET, PROBE_SIZE)
+            if offset != PROBE_OFFSET or capacity < offset + PROBE_SIZE:
+                raise RuntimeError("CUDA IPC probe exported the wrong allocation or offset")
+            (directory / "receive.handle").write_bytes(handle)
+            subprocess.run([sys.executable, "-u", "-m", "colab_t4.resident_assets", "--write-probe",
+                            library, cubin, directory, dev.uuid, str(offset)], check=True, timeout=90)
+            if dev.download(device + PROBE_OFFSET - 1, len(expected)) != expected:
+                raise RuntimeError("E4M3 CUDA IPC probe disagrees with the format reference or overwrote a guard byte")
+        stats = read_json(directory / "writer.json")
+    save_json(output, {"status": "passed", "transport": "cross_process_cuda_ipc", "codes_checked": 254,
+                       "receive_offset": offset, "cuda": dev.versions, **stats})
 
 
 if __name__ == "__main__":
-    bridge, cubin, report = map(Path, sys.argv[1:])
-    fp8_roundtrip(bridge, cubin, report)
+    if sys.argv[1] == "--write-probe":
+        bridge, cubin, directory, uuid, offset = sys.argv[2:]
+        write_probe(Path(bridge), Path(cubin), Path(directory), uuid, int(offset))
+    else:
+        bridge, cubin, report = map(Path, sys.argv[1:])
+        fp8_roundtrip(bridge, cubin, report)

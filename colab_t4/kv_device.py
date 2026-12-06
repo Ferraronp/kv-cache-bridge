@@ -61,6 +61,15 @@ class Device:
         with self.open_handle(Path(handle_path).read_bytes(), expected_uuid) as pointer:
             yield pointer
 
+    def export_range(self, ptr, size):
+        export = self.lib.kv_export_range
+        export.argtypes = [PTR, SIZE, PTR, C.POINTER(SIZE), C.POINTER(SIZE)]
+        export.restype = C.c_int
+        handle = C.create_string_buffer(64)
+        offset, capacity = SIZE(), SIZE()
+        self.call("export_range", ptr, size, handle, C.byref(offset), C.byref(capacity))
+        return handle.raw, offset.value, capacity.value
+
     @contextmanager
     def open_handle(self, data, expected_uuid):
         if self.uuid != expected_uuid:
