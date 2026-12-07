@@ -1,4 +1,4 @@
-"""Capture live TensorRT-LLM T512 pages into the converter's CUDA IPC arena."""
+"""Measure TensorRT-LLM prefill and optionally export live KV pages."""
 import hashlib
 import inspect
 import json
@@ -19,7 +19,10 @@ model_dir = sys.argv[2]
 cfg = json.loads(Path(sys.argv[3]).read_text())
 resident = cfg.get("resident", False)
 experiment = cfg.get("experiment", False)
-context = cfg.get("context", T512_CONTEXT) if experiment else T512_CONTEXT
+prefill_only = cfg.get("prefill_only", False)
+context = cfg.get("context", T512_CONTEXT) if experiment or prefill_only else T512_CONTEXT
+chunked_prefill = cfg.get("chunked_prefill", True) if prefill_only else True
+prefill_budget = cfg["prefill_chunk_tokens"]
 source_format = cfg.get("source_format", "fp16")
 if source_format not in {"fp16", "fp8"} or (source_format == "fp8" and not resident):
     raise ValueError("FP8 KV requires resident mode")
@@ -32,7 +35,7 @@ os.environ.update(TLLM_WORKER_USE_SINGLE_PROCESS="1", TRTLLM_SKIP_KV_CACHE_ESTIM
 status = {
     "stage": "begin", "backend": "VANILLA", "profile": "sm86-sm89", "model_dir": model_dir,
     "kv_cache_dtype": source_format, "fp8_scale": 1.0 if source_format == "fp8" else None, "attention_implementation": T512_ATTENTION,
-    "max_num_tokens": T512_CHUNK_TOKENS, "context": context, "chunked_prefill": True,
+    "max_num_tokens": prefill_budget, "context": context, "chunked_prefill": chunked_prefill,
     "cache_prefill_masks": True, "skip_multitoken_finite_check": True,
     "single_token_attention": "Math SDPA", "rmsnorm": "fused Triton FP16", "gelu": "PyTorch tanh",
 }
@@ -98,10 +101,11 @@ try:
     from .resident_layout import SOURCE_TYPES, open_receive_plan, plan_page_writes, prompt_ids
     from .experiment_transfer import destination_hash, transfer
 
-    if cfg["prefill_chunk_tokens"] != T512_CHUNK_TOKENS or any(
-        case["length"] + 1 > context for case in cfg["cases"]
-    ):
+    expected_budget = T512_CHUNK_TOKENS if chunked_prefill else context
+    if prefill_budget != expected_budget or any(case["length"] + 1 > context for case in cfg["cases"]):
         raise RuntimeError("The TRT request plan does not fit the T512 context or chunk budget")
+    if prefill_only and (resident or experiment):
+        raise ValueError("Standalone prefill cannot share a worker with the resident experiments")
     device = torch.cuda.get_device_properties(0)
     status.update(gpu=device.name, sm=list(torch.cuda.get_device_capability()), torch=str(torch.__version__))
     if torch.cuda.get_device_capability() not in SUPPORTED_SMS:
@@ -143,7 +147,9 @@ try:
     norm = FusedRMSNorm(gm, text_config)
     status["stage"] = "kernel_probes"
     write("run_status.json", status)
-    bridge.probe_efficient(text_config, T512_CHUNK_TOKENS, lambda result: write("efficient_probe.json", result))
+    prompt_lengths = sorted({case["length"] for case in cfg["cases"]}) if prefill_only else None
+    bridge.probe_efficient(text_config, prefill_budget, lambda result: write("efficient_probe.json", result),
+                           prompt_lengths=prompt_lengths)
     norm.probe(lambda result: write("rmsnorm_probe.json", result))
     norm.install()
     print("T512 Efficient SDPA and fused Triton RMSNorm probes passed", flush=True)
@@ -152,13 +158,14 @@ try:
     pool_tokens = cfg.get("kv_pool_tokens") if resident else None
     status.update(kv_pool_tokens_requested=pool_tokens, kv_pool_free_fraction=cfg["kv_pool_fraction"])
     write("run_status.json", status)
-    print("Loading T512", model_dir, flush=True)
+    print(f"Loading TRT with a {prefill_budget}-token budget and chunked prefill={chunked_prefill}",
+          model_dir, flush=True)
     t0 = time.perf_counter()
     source_dtype = torch.float8_e4m3fn if source_format == "fp8" else torch.float16
     llm = LLM(
         model=model_dir, backend="pytorch", dtype="float16", tensor_parallel_size=1,
-        max_batch_size=1, max_seq_len=context, max_num_tokens=T512_CHUNK_TOKENS,
-        enable_chunked_prefill=True,
+        max_batch_size=1, max_seq_len=context, max_num_tokens=prefill_budget,
+        enable_chunked_prefill=chunked_prefill,
         kv_cache_config=KvCacheConfig(
             use_kv_cache_manager_v2=True, enable_block_reuse=False, host_cache_size=0,
             free_gpu_memory_fraction=cfg["kv_pool_fraction"],
@@ -176,10 +183,12 @@ try:
     print("Model loaded in", status["load_s"], "s", flush=True)
 
     from .kv_device import Device
-    dev = Device(cfg["bridge"])
-    if dev.uuid != cfg["uuid"]:
-        raise RuntimeError("TRT-LLM selected the wrong CUDA device")
-    status.update(cuda=dev.versions, kv_host_cache_size=0, capture_count=len(cfg["cases"]))
+    if not prefill_only:
+        dev = Device(cfg["bridge"])
+        if dev.uuid != cfg["uuid"]:
+            raise RuntimeError("TRT-LLM selected the wrong CUDA device")
+        status["cuda"] = dev.versions
+    status.update(kv_host_cache_size=0, capture_count=len(cfg["cases"]))
     write("run_status.json", status)
     token = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=False)
     warm_topics = ["Синий поезд на рассвете", "Керамика и свет", "Зимний сад и ворон"]
@@ -329,8 +338,10 @@ try:
         if effective is not None and len(ids) + steps > effective:
             raise RuntimeError(f"{case['id']}: requested {len(ids) + steps} tokens, "
                                f"but the TRT V2 pool reports a context limit of {effective}")
-        if not begin < end_pos <= min(len(ids), begin + T512_CHUNK_TOKENS):
+        if not begin < end_pos <= min(len(ids), begin + prefill_budget):
             raise RuntimeError(f"{case['id']}: unexpected prefill chunk {begin}:{end_pos}")
+        if not chunked_prefill and (begin != 0 or end_pos != len(ids)):
+            raise RuntimeError(f"{case['id']}: expected one forward for all {len(ids)} tokens")
         start = torch.cuda.Event(enable_timing=True)
         end = torch.cuda.Event(enable_timing=True)
         progress(case, "prefill_chunk_forward", processed=begin, chunk_end=end_pos)
@@ -399,7 +410,8 @@ try:
             finished = last
         else:
             steps = 1
-            result = llm.generate(ids, SamplingParams(max_tokens=1, temperature=0), use_tqdm=False)
+            result = llm.generate(ids, SamplingParams(max_tokens=1, temperature=0, detokenize=not prefill_only),
+                                  use_tqdm=False)
             first = finished = time.perf_counter()
         record["request_first_token_wall_ms"] = (first - before) * 1000
         record["request_total_wall_ms"] = (finished - before) * 1000
@@ -419,7 +431,19 @@ try:
     admission_hooks = watch_kv_admission(KVCacheManagerV2, lambda: active) if cfg.get("trace_progress") else {}
     gm.Gemma4ForCausalLM.forward = timed_forward
     try:
-        if resident:
+        if prefill_only:
+            records = []
+            for case in cfg["cases"]:
+                torch.cuda.reset_peak_memory_stats()
+                result = prefill(case, None)
+                result["torch_peak_allocated_mib"] = torch.cuda.max_memory_allocated() / 1024**2
+                result["torch_peak_reserved_mib"] = torch.cuda.max_memory_reserved() / 1024**2
+                records.append(result)
+                write("prefill_captures.json", records)
+                chunks = [chunk["stop"] - chunk["start"] for chunk in result["prefill_chunks"]]
+                print(f"{case['id']}: {chunks}, forward {result['prefill_cuda_event_ms']:.2f} ms, "
+                      f"first token {result['request_first_token_wall_ms']:.2f} ms", flush=True)
+        elif resident:
             dev.call("load_quant", os.fsencode(cfg["cubin"]))
             control = Path(cfg["control"])
             print("READY", flush=True, file=protocol)
@@ -457,7 +481,8 @@ try:
         gm.Gemma4ForCausalLM.forward = original_forward
         for method, original in admission_hooks.items():
             setattr(KVCacheManagerV2, method, original)
-    status.update(stage="finished", status="cache_snapshot_ok", mask_cache=bridge.mask_cache_stats(),
+    status.update(stage="finished", status="prefill_ok" if prefill_only else "cache_snapshot_ok",
+                  mask_cache=bridge.mask_cache_stats(),
                   rmsnorm_fused_calls=norm.calls)
     write("run_status.json", status)
 except BaseException as exc:

@@ -1,5 +1,29 @@
 # Эксперименты на L4 в существующем Colab
 
+## Короткая проверка TRT prefill одним проходом
+
+Вставь одну ячейку в подготовленный Colab с L4. Она подхватит код из отдельной ветки и запустит его с теми же кешированными весами и TRT-окружением.
+
+```python
+from pathlib import Path
+import subprocess as sp
+import sys
+
+base = Path("/content/kv-cache-bridge-l4")
+sp.run(["git", "-C", str(base), "fetch", "--no-tags", "origin", "l4-single-pass-prefill"], check=True)
+rev = sp.check_output(["git", "-C", str(base), "rev-parse", "FETCH_HEAD"], text=True).strip()
+checkout = Path(f"/content/kv-prefill-{rev}")
+if not checkout.exists():
+    sp.run(["git", "-C", str(base), "worktree", "add", "--detach", str(checkout), rev], check=True)
+sp.run([sys.executable, "-u", "-m", "colab_t4.prefill_smoke"], cwd=checkout, check=True)
+```
+
+По умолчанию выполняются один общий прогрев и по два замера на 82, 512 и 513 токенах. TRT заполняет кэш одним проходом и генерирует один токен. Окно локального attention равно 512. Для A/B добавь `"--compare-chunked"` в последний вызов. Второй воркер загрузит ту же модель и повторит замеры с чанками по 512.
+
+Путь к `summary.json` печатается в конце. В нём есть размеры фактических проходов, медианы prefill и задержки до первого токена, пиковые аллокации PyTorch и ID первого токена. Сырые замеры и диагностика ядра лежат в каталоге того же запуска.
+
+## Эксперименты с переносом KV
+
 Дождись завершения текущей ячейки с бенчмарком. Новый запуск использует прежние зависимости, скачанные веса, CUDA-бэкенд b13030, патченую `libllama`, IPC-библиотеку и SM89 cubin из `/content/kv-cache-bridge-state`. Он собирает только исполнитель `kv_llama_experiment` и кеширует его по хешу исходников. Ноутбук и существующий каталог репозитория можно оставить открытыми. Если ранее был задан `KV_BRIDGE_STATE`, оставь это значение в окружении.
 
 ## Подхватить обновление

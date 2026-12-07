@@ -192,8 +192,8 @@ def v2_sdpa_forward(self, q, k, v, metadata, forward_args):
 
 
 @torch.inference_mode()
-def probe_efficient(config, budget, record):
-    """Check that the pinned PyTorch build supports T512's masked FP16 shapes."""
+def probe_efficient(config, budget, record, *, prompt_lengths=None):
+    """Check that the pinned PyTorch build supports the masked FP16 shapes."""
     from torch.nn.attention import SDPBackend, sdpa_kernel
 
     heads = int(config["num_attention_heads"])
@@ -203,11 +203,16 @@ def probe_efficient(config, budget, record):
         (int(config.get("global_head_dim", 512)),
          int(config.get("num_global_key_value_heads") or kv_heads), None),
     )
+    if prompt_lengths is None:
+        slices = ((82, 0), (128, 0), (budget, 0), (budget, MAX_PROMPT_TOKENS - budget))
+    else:
+        slices = sorted({(min(budget, length - past), past)
+                         for length in prompt_lengths for past in range(0, length, budget)})
     cases = []
     for dim, kh, window in shapes:
         if heads % kh:
             raise RuntimeError(f"Unexpected GQA geometry: {heads} query heads and {kh} KV heads")
-        for nq, past in ((82, 0), (128, 0), (budget, 0), (budget, MAX_PROMPT_TOKENS - budget)):
+        for nq, past in slices:
             first = max(0, past + 1 - window) if window is not None else 0
             nk = past + nq - first
             case = {"head_dim": dim, "q": nq, "kv": nk, "past": past, "window": window}

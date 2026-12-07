@@ -8,13 +8,13 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from colab_t4 import experiments
+from colab_t4 import experiments, prefill_smoke
 from colab_t4.bench_layout import TYPE, plan
 from colab_t4.config import Config, Run
 from colab_t4.experiment_audit import audit
 from colab_t4.experiment_transfer import ROUTES, destination_hash, transfer
 from colab_t4.experiments import LENGTHS, EXTENDED, rotate_routes
-from colab_t4.kv_layout import GLOBAL, SWA, SWA_WINDOW, position_start, row_bytes
+from colab_t4.kv_layout import GLOBAL, SWA, SWA_WINDOW, position_start, row_bytes, save_json
 from colab_t4.resident_layout import SOURCE_TYPES, TARGET_FORMATS, prompt_ids
 from colab_t4.run_bench import llama_worker
 
@@ -67,6 +67,39 @@ class Memory:
 
 
 class ExperimentsTest(unittest.TestCase):
+    def test_short_prefill_runs_only_the_selected_worker(self):
+        with TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            run = Run(Config(lengths=prefill_smoke.LENGTHS, decode_tokens=1), output, (8, 9))
+            model = output / "model"
+            for chunked, budget in ((False, run.config.context), (True, 512)):
+                with self.subTest(chunked=chunked), patch.object(Run, "logged") as logged:
+                    def fake_worker(name, args, **kwargs):
+                        control = prefill_smoke.read_json(args[-1])
+                        self.assertTrue(control["prefill_only"])
+                        self.assertEqual(control["chunked_prefill"], chunked)
+                        self.assertEqual(control["prefill_chunk_tokens"], budget)
+                        self.assertEqual([case["length"] for case in control["cases"]],
+                                         [82, 512, 513] * 2)
+                        self.assertEqual(control["warm_steps"], 0)
+                        folder = args[-3]
+                        folder.mkdir()
+                        captures = [{
+                            **case, "prefill_chunks": [{"start": 0, "stop": case["length"]}],
+                            "prefill_model_wall_ms": float(case["repeat"]),
+                            "prefill_cuda_event_ms": float(case["repeat"]),
+                            "request_first_token_wall_ms": 4.0, "first_token": 42,
+                            "torch_peak_allocated_mib": 10.0, "torch_peak_reserved_mib": 12.0,
+                        } for case in control["cases"]]
+                        save_json(folder / "prefill_captures.json", captures)
+
+                    logged.side_effect = fake_worker
+                    records = prefill_smoke.run_worker(run, {}, model, chunked=chunked)
+                    logged.assert_called_once()
+                    summary = prefill_smoke.summarize(records)
+                    self.assertEqual(summary[-1]["first_tokens"], [42, 42])
+                    self.assertEqual(summary[-1]["prefill_wall_ms"], 1.5)
+
     def test_routes_share_bytes_with_split_source_and_destination(self):
         n = 82
         for src_type in SOURCE_TYPES.values():

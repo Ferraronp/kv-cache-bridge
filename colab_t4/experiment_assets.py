@@ -48,23 +48,29 @@ print(json.dumps([d.version, archive.get('hashes', {}).get('sha256') or archive.
     return env
 
 
-def reuse_models(run, trt=None, gguf=None):
-    cfg = run.config
+def reuse_trt_checkpoint(run, trt=None):
     if trt is None:
-        trt = cfg.model_cache / T512_MODEL_NAME
+        trt = run.config.model_cache / T512_MODEL_NAME
         if not t512_checkpoint(trt):
             raise FileNotFoundError("Existing W8A16 checkpoint missing. Pass --trt-model with its directory.")
+    if not (trt / "config.json").is_file() or not (trt / "hf_quant_config.json").is_file():
+        raise FileNotFoundError("Cached TRT checkpoint is incomplete")
+    return trt.resolve()
+
+
+def reuse_models(run, trt=None, gguf=None):
+    trt = reuse_trt_checkpoint(run, trt)
     if gguf is None:
-        candidates = [p for p in (cfg.cache_dir / "gguf").glob(f"*/{GGUF_FILENAME}") if p.is_file()]
+        candidates = [p for p in (run.config.cache_dir / "gguf").glob(f"*/{GGUF_FILENAME}") if p.is_file()]
         gguf = max(candidates, key=lambda p: p.stat().st_mtime, default=None)
-    if not (trt / "hf_quant_config.json").is_file() or gguf is None or not gguf.is_file():
-        raise FileNotFoundError("Cached model files missing. Pass --trt-model and --gguf with existing files.")
+    if gguf is None or not gguf.is_file():
+        raise FileNotFoundError("Cached GGUF missing. Pass --gguf with an existing file.")
     text = read_json(trt / "config.json")
     text = text.get("text_config") or text
     with gguf.open("rb") as file:
         if file.read(4) != b"GGUF" or gguf.stat().st_size < 512 * 1024**2:
             raise ValueError("Existing GGUF is incomplete")
-    run.json("models.json", {"trt": str(trt.resolve()), "gguf": str(gguf.resolve()),
+    run.json("models.json", {"trt": str(trt), "gguf": str(gguf.resolve()),
                             "gguf_bytes": gguf.stat().st_size,
                             "trt_max_position_embeddings": text.get("max_position_embeddings")})
     return Models(trt, gguf)
