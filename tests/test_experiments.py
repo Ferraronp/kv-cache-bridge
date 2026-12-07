@@ -72,6 +72,35 @@ class Memory:
 
 
 class ExperimentsTest(unittest.TestCase):
+    def test_swa_ab_warms_matching_single_pass_workers_and_keeps_the_baseline(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lengths = (82, 1024, 4096)
+            self.assertEqual(prefill_smoke.SWA_LENGTHS, lengths)
+            run = Run(Config(lengths=lengths, repeats=3), root, (8, 9))
+            calls = []
+
+            def worker(run, env, model, mode, *, use_flashinfer_swa, warm_planned_lengths):
+                calls.append((mode, use_flashinfer_swa, warm_planned_lengths))
+                if use_flashinfer_swa:
+                    raise RuntimeError("FA2 probe failed")
+                return []
+
+            with (
+                patch.object(sys, "argv", ["prefill_smoke", "--variants", "swa-ab"]),
+                patch.object(Run, "start", return_value=run) as start,
+                patch.object(prefill_smoke, "trt_assets", return_value=(root / "model", {})),
+                patch.object(prefill_smoke, "run_worker", side_effect=worker),
+                patch.object(prefill_smoke, "summarize", return_value=[{"length": 4096}]),
+            ):
+                self.assertEqual(prefill_smoke.main(), 2)
+            self.assertEqual(start.call_args.args[0].lengths, lengths)
+            self.assertEqual(start.call_args.args[0].repeats, 3)
+            self.assertEqual(calls, [("single-pass", False, True), ("single-pass", True, True)])
+            summary = prefill_smoke.read_json(root / "summary.json")
+            self.assertEqual(summary["single_pass"], [{"length": 4096}])
+            self.assertEqual(summary["errors"]["swa-fa2"], "FA2 probe failed")
+
     def test_gpu_ple_uses_parent_placement_and_copies_slices_to_final_weight(self):
         copies = []
 

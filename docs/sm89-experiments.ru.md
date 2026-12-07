@@ -10,7 +10,7 @@ import signal
 import subprocess as sp
 import sys
 
-VARIANTS = "all"  # @param ["single-pass", "direct-kv", "chunked", "hybrid", "all", "ple-ab"]
+VARIANTS = "all"  # @param ["single-pass", "direct-kv", "chunked", "hybrid", "all", "ple-ab", "swa-ab"]
 LENGTH_SET = "short"  # @param ["short", "1k-4k", "both"]
 HYBRID_PREFILL = "direct-kv"  # @param ["single-pass", "direct-kv", "chunked"]
 PREPARE_MISSING = True  # @param {type:"boolean"}
@@ -63,12 +63,15 @@ run_live(args, cwd=checkout)
 | `hybrid` | TRT prefill → FP16 KV через CUDA IPC → llama.cpp decode. В том же прогоне обе модели остаются в VRAM, пока отдельно измеряются нативные TRT и llama.cpp. |
 | `all` | Четыре режима последовательно. В гибриде используется выбранный `HYBRID_PREFILL`. |
 | `ple-ab` | CPU PLE и GPU PLE последовательно, по пять замеров на 82 и 4096 токенах. Только TRT, чанки по 512, отдельный профиль после замеров. |
+| `swa-ab` | Single-pass SDPA против single-pass с FlashInfer FA2 в локальных слоях, по три замера на 82, 1024 и 4096 токенах. |
 
 `LENGTH_SET = "short"` проверяет 82, 512 и 513 токенов, `"1k-4k"` проверяет 1024, 2048 и 4096, а `"both"` включает все шесть длин. Каждый из трёх TRT-режимов делает по два замера и выдаёт один токен. Гибридный запуск делает по одному замеру на каждую из трёх конфигураций и выдаёт четыре токена. Окно локального attention Gemma‑4 равно 512 во всех режимах.
 
 Путь к `summary.json` печатается в конце. Для TRT там есть число и размеры проходов, время prefill, задержка до первого токена, пиковые аллокации PyTorch и сравнение первого токена в A/B. Для гибрида отдельно записаны первое событие от TRT, первый токен llama.cpp, время handoff и число переиспользованных токенов. Сырые замеры и логи лежат в том же каталоге.
 
 Для `ple-ab` используются фиксированные длины и две отдельные загрузки одного W8A16-чекпойнта. В `summary.json` сохраняются фактическое расположение PLE, время prefill, TTFT, VRAM и отдельные профили PLE, attention и CUDA-ядер с GEMM/GEMV/matmul в имени. Времена CPU и GPU в профиле могут перекрываться. Профилированные запросы идут после замеров и не входят в медианы.
+
+В `swa-ab` обе конфигурации используют CPU PLE, FP16 KV и прогревают все три длины перед замерами. FlashInfer получает исходные GQA-головки и параметр окна. На глобальных слоях работает Efficient SDPA. Перед замерами результат локального FA2 сверяется с Math SDPA для выбранных длин. Файл `summary.json` содержит сравнение `swa_comparison`, а лог и `swa-fa2/efficient_probe.json` содержат диагностику выбранных ядер.
 
 ## Эксперименты с переносом KV
 

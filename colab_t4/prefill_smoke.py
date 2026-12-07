@@ -21,7 +21,10 @@ REPEATS = 2
 VARIANTS = (*TRT_PREFILL_MODES, "hybrid")
 PLE_LENGTHS = (82, 4096)
 PLE_REPEATS = 5
-REPORT_KEYS = {"single-pass": "single_pass", "direct-kv": "direct_kv", "chunked": "chunked_512", "hybrid": "hybrid"}
+SWA_LENGTHS = (82, 1024, 4096)
+SWA_REPEATS = 3
+REPORT_KEYS = {"single-pass": "single_pass", "direct-kv": "direct_kv", "chunked": "chunked_512",
+               "hybrid": "hybrid", "swa-fa2": "swa_fa2"}
 
 
 def trt_assets(run, supplied_model, *, prepare_missing):
@@ -45,9 +48,11 @@ def trt_assets(run, supplied_model, *, prepare_missing):
     return model, dict(env, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
 
 
-def run_worker(run, env, model, mode, *, ple_device=None):
+def run_worker(run, env, model, mode, *, ple_device=None, use_flashinfer_swa=False, warm_planned_lengths=False):
     cfg = run.config
     label = mode if ple_device is None else f"ple-{ple_device}"
+    if use_flashinfer_swa:
+        label = "swa-fa2"
     cases = [{"id": f"{length}-{repeat}", "length": length, "repeat": repeat}
              for repeat in range(1, cfg.repeats + 1) for length in cfg.lengths]
     controls = run.json(f"{label}.json", {
@@ -55,6 +60,7 @@ def run_worker(run, env, model, mode, *, ple_device=None):
         "kv_pool_fraction": cfg.kv_pool_fraction, "warm_seed": cfg.warm_seed,
         "warm_ids": WARM_IDS, "warm_steps": 0, "cases": cases,
         "ple_device": ple_device or "cpu", "profile_prefill": ple_device is not None,
+        "use_flashinfer_swa": use_flashinfer_swa, "warm_planned_lengths": warm_planned_lengths,
     })
     output = run.output / label
     log = run.output / f"{label}.log"
@@ -177,7 +183,7 @@ def run_ple_ab(run, env, model):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--variants", default="single-pass",
-                        help=f"Comma-separated subset of {','.join(VARIANTS)}, all, or the separate ple-ab run")
+                        help=f"Comma-separated subset of {','.join(VARIANTS)}, all, ple-ab, or swa-ab")
     parser.add_argument("--length-set", choices=LENGTH_SETS, default="short",
                         help="short: 82/512/513, 1k-4k: 1024/2048/4096, both: all six lengths")
     parser.add_argument("--compare-chunked", action="store_true", help="Run the 512-token baseline too")
@@ -188,14 +194,21 @@ def main():
     parser.add_argument("--output-root", type=Path, default=STATE_DIR / "prefill-smoke")
     args = parser.parse_args()
     ple_ab = args.variants == "ple-ab"
+    swa_ab = args.variants == "swa-ab"
     variants = VARIANTS if args.variants == "all" else tuple(item.strip() for item in args.variants.split(","))
-    if not ple_ab and (set(variants) - set(VARIANTS) or len(set(variants)) != len(variants)):
-        parser.error(f"Choose unique variants from {', '.join(VARIANTS)}, all, or ple-ab on its own")
-    if args.compare_chunked and "chunked" not in variants:
+    if swa_ab:
+        variants = ("single-pass", "swa-fa2")
+        lengths, repeats = SWA_LENGTHS, SWA_REPEATS
+    elif ple_ab:
+        lengths, repeats = PLE_LENGTHS, PLE_REPEATS
+    else:
+        if set(variants) - set(VARIANTS) or len(set(variants)) != len(variants):
+            parser.error(f"Choose unique variants from {', '.join(VARIANTS)}, all, ple-ab, or swa-ab")
+        lengths, repeats = LENGTH_SETS[args.length_set], REPEATS
+    if not swa_ab and args.compare_chunked and "chunked" not in variants:
         variants += ("chunked",)
-    lengths = PLE_LENGTHS if ple_ab else LENGTH_SETS[args.length_set]
-    run = Run.start(Config(lengths=lengths, repeats=PLE_REPEATS if ple_ab else REPEATS,
-                           decode_tokens=4, warm_tokens=1, trt_timeout=600 if ple_ab else 300,
+    run = Run.start(Config(lengths=lengths, repeats=repeats,
+                           decode_tokens=4, warm_tokens=1, trt_timeout=600 if ple_ab or swa_ab else 300,
                            llama_timeout=180, output_root=args.output_root))
     print(f"Prompt lengths: {', '.join(map(str, lengths))}", flush=True)
     print("Checking the cached TRT runtime and checkpoint", flush=True)
@@ -211,7 +224,10 @@ def main():
                 result = run_hybrid(run, env, model, args.gguf, args.hybrid_prefill,
                                     prepare_missing=args.prepare_missing)
             else:
-                result = summarize(run_worker(run, env, model, variant), lengths)
+                fa2 = variant == "swa-fa2"
+                records = run_worker(run, env, model, "single-pass" if fa2 else variant,
+                                     use_flashinfer_swa=fa2, warm_planned_lengths=swa_ab)
+                result = summarize(records, lengths, repeats)
             report[REPORT_KEYS[variant]] = result
         except Exception as exc:
             failures[variant] = str(exc)
@@ -222,6 +238,8 @@ def main():
         report["comparison"] = compare_prefill(report["single_pass"], report["chunked_512"])
     if "direct_kv" in report and "single_pass" in report:
         report["direct_kv_comparison"] = compare_prefill(report["direct_kv"], report["single_pass"])
+    if "swa_fa2" in report and "single_pass" in report:
+        report["swa_comparison"] = compare_prefill(report["swa_fa2"], report["single_pass"])
     summary = run.json("summary.json", report)
     print(f"Summary: {summary}", flush=True)
     return 2 if failures else 0

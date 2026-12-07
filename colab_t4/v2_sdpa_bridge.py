@@ -13,6 +13,7 @@ MASK_CACHE_LIMIT = 32 * 1024 * 1024
 _MASK_CACHE = OrderedDict()
 _MASK_CACHE_BYTES = 0
 MASK_STATS = {'hits': 0, 'misses': 0, 'evictions': 0}
+FLASHINFER_SWA_CALLS = 0
 
 
 def attention_mask(device, nq, past, first_key, window, cache=False):
@@ -81,7 +82,20 @@ def _sdpa_backend(nq):
     return SDPBackend.EFFICIENT_ATTENTION if nq > 1 else SDPBackend.MATH
 
 
-def v2_sdpa_forward(self, q, k, v, metadata, forward_args, *, use_fresh_kv=False):
+def flashinfer_swa(q, k, v, window, scale):
+    from flashinfer import single_prefill_with_kv_cache
+
+    global FLASHINFER_SWA_CALLS
+    # Gemma's window counts the query position. FlashInfer's left bound
+    # counts keys strictly to the left of that position.
+    result = single_prefill_with_kv_cache(q.contiguous(), k.contiguous(), v.contiguous(),
+                                          causal=True, window_left=window - 1,
+                                          backend="fa2", sm_scale=scale)
+    FLASHINFER_SWA_CALLS += 1
+    return result
+
+
+def v2_sdpa_forward(self, q, k, v, metadata, forward_args, *, use_fresh_kv=False, use_flashinfer_swa=False):
     """One-request at a time, page-correct functional replacement for VANILLA.
 
     - Uses actual V2 per-layer page tables, never assumes page IDs are uniform.
@@ -174,21 +188,23 @@ def v2_sdpa_forward(self, q, k, v, metadata, forward_args, *, use_fresh_kv=False
         if key.dtype != part_q.dtype or value.dtype != part_q.dtype:
             raise RuntimeError(f"Layer {index}: dtype mismatch Q={part_q.dtype}, KV={key.dtype}")
 
-        # SDPA inputs [1, H, Q, D]. Expand GQA explicitly for both SDPA kernels.
-        q4 = part_q.transpose(0, 1).unsqueeze(0)
-        repeat = self.num_heads // self.num_kv_heads
-        k4 = key.transpose(0, 1).unsqueeze(0).repeat_interleave(repeat, dim=1)
-        v4 = value.transpose(0, 1).unsqueeze(0).repeat_interleave(repeat, dim=1)
         if self.num_heads % self.num_kv_heads:
             raise RuntimeError("Invalid GQA grouping")
-        mask = attention_mask(q.device, nq, past, first_key, window, cache=nq > 1)
         # Gemma4's q_scaling is chosen so final softmax scale equals 1.0.
         scale = None if self.q_scaling is None else 1.0 / (math.sqrt(self.head_dim) * self.q_scaling)
-        # Enable only the selected backend so a failed Efficient SDPA launch
-        # cannot silently change the measured prefill path.
-        with sdpa_kernel(backends=[_sdpa_backend(nq)]):
-            result = F.scaled_dot_product_attention(q4, k4, v4, attn_mask=mask, scale=scale)
-        outs.append(result.squeeze(0).transpose(0, 1).reshape(nq, -1))
+        if use_flashinfer_swa and window is not None and self.head_dim == 256 and nq > 1 and not fp8:
+            result = flashinfer_swa(part_q, key, value, window, scale)
+        else:
+            # SDPA inputs [1, H, Q, D]. Expand GQA for the existing SDPA kernels.
+            q4 = part_q.transpose(0, 1).unsqueeze(0)
+            repeat = self.num_heads // self.num_kv_heads
+            k4 = key.transpose(0, 1).unsqueeze(0).repeat_interleave(repeat, dim=1)
+            v4 = value.transpose(0, 1).unsqueeze(0).repeat_interleave(repeat, dim=1)
+            mask = attention_mask(q.device, nq, past, first_key, window, cache=nq > 1)
+            with sdpa_kernel(backends=[_sdpa_backend(nq)]):
+                result = F.scaled_dot_product_attention(q4, k4, v4, attn_mask=mask, scale=scale)
+            result = result.squeeze(0).transpose(0, 1)
+        outs.append(result.reshape(nq, -1))
         q_offset += nq
         kv_offset += nq
 
@@ -198,8 +214,8 @@ def v2_sdpa_forward(self, q, k, v, metadata, forward_args, *, use_fresh_kv=False
 
 
 @torch.inference_mode()
-def probe_efficient(config, budget, record, *, prompt_lengths=None):
-    """Check that the pinned PyTorch build supports the masked FP16 shapes."""
+def probe_efficient(config, budget, record, *, prompt_lengths=None, use_flashinfer_swa=False):
+    """Check the selected FP16 kernels against Math SDPA for the prompt shapes."""
     from torch.nn.attention import SDPBackend, sdpa_kernel
 
     heads = int(config["num_attention_heads"])
@@ -221,14 +237,21 @@ def probe_efficient(config, budget, record, *, prompt_lengths=None):
         for nq, past in slices:
             first = max(0, past + 1 - window) if window is not None else 0
             nk = past + nq - first
-            case = {"head_dim": dim, "q": nq, "kv": nk, "past": past, "window": window}
+            use_fa2 = use_flashinfer_swa and window is not None and dim == 256 and nq > 1
+            case = {"head_dim": dim, "q": nq, "kv": nk, "past": past, "window": window,
+                    "backend": "flashinfer-fa2" if use_fa2 else _sdpa_backend(nq).name}
             try:
-                q = (torch.randn(nq, heads, dim, device="cuda", dtype=torch.float16) * .15).transpose(0, 1)[None]
-                k, v = ((torch.randn(nk, kh, dim, device="cuda", dtype=torch.float16) * .15)
-                        .transpose(0, 1)[None].repeat_interleave(heads // kh, dim=1) for _ in range(2))
+                q_nhd = torch.randn(nq, heads, dim, device="cuda", dtype=torch.float16) * .15
+                k_nhd, v_nhd = (torch.randn(nk, kh, dim, device="cuda", dtype=torch.float16) * .15 for _ in range(2))
+                q = q_nhd.transpose(0, 1)[None]
+                k, v = (tensor.transpose(0, 1)[None].repeat_interleave(heads // kh, dim=1)
+                        for tensor in (k_nhd, v_nhd))
                 mask = attention_mask(q.device, nq, past, first, window)
-                with sdpa_kernel(backends=[_sdpa_backend(nq)]):
-                    y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=1.0)
+                if use_fa2:
+                    y = flashinfer_swa(q_nhd, k_nhd, v_nhd, window, 1.0).transpose(0, 1)[None]
+                else:
+                    with sdpa_kernel(backends=[_sdpa_backend(nq)]):
+                        y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=1.0)
                 with sdpa_kernel(backends=[SDPBackend.MATH]):
                     ref = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=1.0)
                 nrmse = float((y.float() - ref.float()).square().mean().sqrt()
@@ -239,11 +262,11 @@ def probe_efficient(config, budget, record, *, prompt_lengths=None):
             cases.append(case)
             record({"passed": False, "cases": cases})
             if not case["passed"]:
-                raise RuntimeError(f"T512 Efficient SDPA probe failed: {case}")
+                raise RuntimeError(f"Prefill attention probe failed: {case}")
     record({"passed": True, "cases": cases})
 
 
-def install(*, use_fresh_kv=False):
+def install(*, use_fresh_kv=False, use_flashinfer_swa=False):
     """Monkeypatch only rc20 VANILLA metadata/forward before LLM is created."""
     import importlib.metadata
     from tensorrt_llm._torch.attention_backend.interface import AttentionMetadata, merge_attention_forward_args
@@ -267,7 +290,8 @@ def install(*, use_fresh_kv=False):
         if metadata.kv_cache_manager is None:
             return previous_forward(self, q, k, v, metadata, forward_args=forward_args, **kwargs)
         args = merge_attention_forward_args(forward_args, kwargs)
-        return v2_sdpa_forward(self, q, k, v, metadata, args, use_fresh_kv=use_fresh_kv)
+        return v2_sdpa_forward(self, q, k, v, metadata, args, use_fresh_kv=use_fresh_kv,
+                               use_flashinfer_swa=use_flashinfer_swa)
     VanillaAttentionMetadata.prepare = patched_prepare
     VanillaAttention.forward = patched_forward
     vanilla._kv_bridge_sdpa_installed = True
@@ -370,3 +394,43 @@ if __name__ == '__main__':
     torch.testing.assert_close(tk[-1],k1.reshape(2,8),rtol=0,atol=0)
     torch.testing.assert_close(tv[-1],v1.reshape(2,8),rtol=0,atol=0)
     print("✓ CPU SDPA smoke: causal/SWA, KV-sharing, global page ids, decode",flush=True)
+
+    # Emulate FA2's inclusive window with Math SDPA. Check GQA inputs and
+    # lower-right causal alignment when the page read starts inside the prefix.
+    from torch.nn.attention import sdpa_kernel
+    fa2_shapes = []
+
+    def emulate_fa2(q, k, v, *, causal, window_left, backend, sm_scale):
+        assert causal and window_left == 3 and backend == "fa2" and sm_scale == 1.0
+        assert q.shape[1] == 4 and k.shape[1] == v.shape[1] == 2
+        fa2_shapes.append((len(q), len(k)))
+        query = torch.arange(len(k) - len(q), len(k))[:, None]
+        key = torch.arange(len(k))[None, :]
+        mask = (key <= query) & (key >= query - window_left)
+        expanded = [t.transpose(0, 1)[None].repeat_interleave(2, dim=1) for t in (k, v)]
+        with sdpa_kernel(backends=[SDPBackend.MATH]):
+            return F.scaled_dot_product_attention(q.transpose(0, 1)[None], *expanded,
+                                                  attn_mask=mask[None, None], scale=sm_scale)[0].transpose(0, 1)
+
+    q = torch.randn(12, 4 * 256, dtype=torch.float16)
+    k, v = (torch.randn(12, 2 * 256, dtype=torch.float16) for _ in range(2))
+    mod = SimpleNamespace(layer_idx=0, num_heads=4, num_kv_heads=2, head_dim=256, q_scaling=1 / math.sqrt(256))
+
+    def sw_prefill(use_fa2):
+        manager = FakeManager()
+        manager.buffers[0] = torch.zeros(12, 2, 4, 2, 256, dtype=torch.float16)
+        results = []
+        for past in (0, 6):
+            meta = SimpleNamespace(kv_cache_manager=manager, request_ids=["test"], seq_lens=[6],
+                                   kv_cache_params=SimpleNamespace(num_cached_tokens_per_seq=[past]))
+            chunk = slice(past, past + 6)
+            results.append(v2_sdpa_forward(mod, q[chunk], k[chunk], v[chunk], meta, cfg, use_flashinfer_swa=use_fa2))
+        return torch.cat(results), manager.buffers[0]
+
+    with patch.dict(sys.modules, {"flashinfer": SimpleNamespace(single_prefill_with_kv_cache=emulate_fa2)}):
+        expected, expected_kv = sw_prefill(False)
+        actual, actual_kv = sw_prefill(True)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(actual_kv, expected_kv, rtol=0, atol=0)
+    assert fa2_shapes == [(6, 6), (6, 9)]
+    print("✓ CPU FlashInfer adapter smoke: native GQA shapes, inclusive local window, cached prefix", flush=True)

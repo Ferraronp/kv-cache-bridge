@@ -23,6 +23,7 @@ experiment = cfg.get("experiment", False)
 prefill_only = cfg.get("prefill_only", False)
 ple_device = cfg.get("ple_device", "cpu")
 profile_prefill = cfg.get("profile_prefill", False)
+use_flashinfer_swa = cfg.get("use_flashinfer_swa", False)
 context = cfg.get("context", T512_CONTEXT) if experiment or prefill_only else T512_CONTEXT
 mode = cfg.get("prefill_mode", "chunked" if cfg.get("chunked_prefill", True) else "single-pass")
 controls = prefill_controls(mode, context)
@@ -44,6 +45,8 @@ status = {
     "cache_prefill_masks": True, "skip_multitoken_finite_check": True,
     "single_token_attention": "Math SDPA", "rmsnorm": "fused Triton FP16", "gelu": "PyTorch tanh",
 }
+if use_flashinfer_swa:
+    status["attention_implementation"] += " with FlashInfer FA2 for local prefill"
 
 
 def write(name, value):
@@ -114,6 +117,8 @@ try:
         raise ValueError("Standalone prefill cannot share a worker with the resident experiments")
     if ple_device not in ("cpu", "cuda") or ((ple_device == "cuda" or profile_prefill) and not prefill_only):
         raise ValueError("GPU PLE and prefill profiling require the standalone TRT worker")
+    if use_flashinfer_swa and not (prefill_only and source_format == "fp16"):
+        raise ValueError("The FlashInfer SWA experiment requires standalone FP16 prefill")
     device = torch.cuda.get_device_properties(0)
     status.update(gpu=device.name, sm=list(torch.cuda.get_device_capability()), torch=str(torch.__version__))
     if torch.cuda.get_device_capability() not in SUPPORTED_SMS:
@@ -133,6 +138,8 @@ try:
     layers = list(txt.layer_types)
     if (txt.model_type, count, writer_count, int(txt.sliding_window)) != ("gemma4_text", 42, 24, SWA_WINDOW):
         raise RuntimeError("The checkpoint does not match Gemma4 E4B's 24-writer, 512-token SWA geometry")
+    if use_flashinfer_swa and txt.head_dim != 256:
+        raise RuntimeError("The FlashInfer SWA experiment expects local head_dim=256")
     if tuple(i for i, name in enumerate(layers[:writer_count]) if name == "full_attention") != GLOBAL:
         raise RuntimeError(f"Unexpected Gemma4 attention layer order: {layers}")
     status.update(model_type=txt.model_type, num_layers=count, num_kv_writers=writer_count,
@@ -153,7 +160,7 @@ try:
     # Use the same Torch RMSNorm reference as T512 for the probe and
     # ineligible calls. The eligible path below runs the fused Triton kernel.
     sys.modules[gm.RMSNorm.__module__].IS_FLASHINFER_AVAILABLE = False
-    bridge.install(use_fresh_kv=mode == "direct-kv")
+    bridge.install(use_fresh_kv=mode == "direct-kv", use_flashinfer_swa=use_flashinfer_swa)
     raw = json.loads((Path(model_dir) / "config.json").read_text())
     text_config = raw.get("text_config") or raw
     norm = FusedRMSNorm(gm, text_config)
@@ -166,10 +173,10 @@ try:
             prompt_lengths.add(len(cfg["warm_ids"]))
         prompt_lengths = sorted(prompt_lengths)
     bridge.probe_efficient(text_config, prefill_budget, lambda result: write("efficient_probe.json", result),
-                           prompt_lengths=prompt_lengths)
+                           prompt_lengths=prompt_lengths, use_flashinfer_swa=use_flashinfer_swa)
     norm.probe(lambda result: write("rmsnorm_probe.json", result))
     norm.install()
-    print("T512 Efficient SDPA and fused Triton RMSNorm probes passed", flush=True)
+    print("Prefill attention and fused Triton RMSNorm probes passed", flush=True)
 
     status["stage"] = "model_loading"
     pool_tokens = cfg.get("kv_pool_tokens") if resident else None
@@ -217,10 +224,16 @@ try:
     warm_ids = cfg.get("warm_ids") or token.encode(warm, add_special_tokens=False)
     write("warm_prompt.json", {"token_ids": warm_ids, "text": topic})
     before_warmup = norm.calls
+    fa2_before_warmup = bridge.FLASHINFER_SWA_CALLS
     llm.generate(warm_ids, SamplingParams(max_tokens=cfg.get("warm_steps", 1) + 1, temperature=0, ignore_eos=True), use_tqdm=False)
     status["rmsnorm_warmup_calls"] = norm.calls - before_warmup
     if status["rmsnorm_warmup_calls"] == 0:
         raise RuntimeError("The T512 model did not use fused RMSNorm during the warmup")
+    if use_flashinfer_swa:
+        calls = bridge.FLASHINFER_SWA_CALLS - fa2_before_warmup
+        if not calls:
+            raise RuntimeError("The model did not use FlashInfer FA2 during the warmup")
+        status["flashinfer_swa_warmup_calls"] = calls
     status["stage"] = "capture"
     write("run_status.json", status)
     original_forward = gm.Gemma4ForCausalLM.forward
@@ -458,9 +471,9 @@ try:
     try:
         if prefill_only:
             lengths = sorted({case["length"] for case in cfg["cases"]})
-            if profile_prefill:
+            if profile_prefill or cfg.get("warm_planned_lengths"):
                 for length in lengths:
-                    print(f"PLE {ple_device}: warming {length} tokens", flush=True)
+                    print(f"Warming {length} tokens", flush=True)
                     prefill({"id": f"warm-{length}", "length": length}, None)
                 free, total = torch.cuda.mem_get_info()
                 status["memory_after_warmup_mib"] = {"free": free / 1024**2, "total": total / 1024**2}
