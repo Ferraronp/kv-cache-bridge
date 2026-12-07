@@ -12,11 +12,15 @@ TARGET_FORMATS = {**FORMATS, "fp8": (FP8, FP8)}
 RANGE = struct.Struct("<4Q64s")
 
 
-def prompt_ids(n):
+def prompt_ids(n, variant=0):
     seed = SAVED_PROMPT_IDS
     if n < len(seed):
         raise ValueError("Use at least 82 input tokens")
     body = seed[4:-5]
+    if variant:
+        shift = variant % len(body)
+        body = body[shift:] + body[:shift]
+        return seed[:4] + (body * ((n - 9) // len(body) + 1))[:n - 9] + seed[-5:]
     extra = n - len(seed)
     return seed[:-5] + (body * (extra // len(body) + 1))[:extra] + seed[-5:]
 

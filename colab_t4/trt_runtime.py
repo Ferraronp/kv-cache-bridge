@@ -73,6 +73,31 @@ def cuda_13_home():
     return None
 
 
+def runtime_environment(cfg, toolkit, *, bootstrap=False):
+    py = cfg.trt_python
+    env = environment()
+    sites = subprocess.check_output([py, "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+                                    env=env, text=True).strip()
+    if toolkit is None:
+        toolkit = Path(sites) / "nvidia/cu13"
+        cudart = toolkit / "lib/libcudart.so"
+        if bootstrap and not cudart.exists() and (toolkit / "lib/libcudart.so.13").is_file():
+            cudart.symlink_to("libcudart.so.13")
+    if not (toolkit / "bin/nvcc").is_file():
+        raise RuntimeError(f"CUDA 13 compiler missing under {toolkit}. See install-trt-runtime.log")
+    libdirs = json.loads(subprocess.check_output([py, SUPPORT / "runtime_libs.py"], env=env, text=True))
+    env.update(
+        CUDA_HOME=str(toolkit), CUDA_PATH=str(toolkit),
+        PATH=os.pathsep.join([str(py.parent), str(toolkit / "bin"), env.get("PATH", "")]),
+        LD_LIBRARY_PATH=os.pathsep.join(filter(None, [*libdirs, env.get("LD_LIBRARY_PATH")])),
+        LIBRARY_PATH=os.pathsep.join(filter(None, [str(toolkit / "lib"), str(toolkit / "lib64"), env.get("LIBRARY_PATH")])),
+        MAX_JOBS="2", FLASHINFER_JIT_VERBOSE="1", TLLM_WORKER_USE_SINGLE_PROCESS="1",
+        TRT_LLM_DISABLE_LOAD_WEIGHTS_IN_PARALLEL="1", TRTLLM_SKIP_KV_CACHE_ESTIMATION="1",
+        HF_HUB_DISABLE_TELEMETRY="1", PYTORCH_ALLOC_CONF="expandable_segments:True",
+    )
+    return env, toolkit, Path(sites)
+
+
 def prepare_trt(run):
     cfg = run.config
     env = environment()
@@ -128,25 +153,7 @@ def prepare_trt(run):
         reused = False
     run.logged("trt-pip-check", [*pip, "check"], env=env, timeout=180)
 
-    sites = subprocess.check_output([py, "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
-                                    env=env, text=True).strip()
-    if toolkit is None:
-        toolkit = Path(sites) / "nvidia/cu13"
-        cudart = toolkit / "lib/libcudart.so"
-        if not cudart.exists() and (toolkit / "lib/libcudart.so.13").is_file():
-            cudart.symlink_to("libcudart.so.13")
-    if not (toolkit / "bin/nvcc").is_file():
-        raise RuntimeError(f"CUDA 13 compiler missing under {toolkit}. See install-trt-runtime.log")
-    libdirs = json.loads(subprocess.check_output([py, SUPPORT / "runtime_libs.py"], env=env, text=True))
-    env.update(
-        CUDA_HOME=str(toolkit), CUDA_PATH=str(toolkit),
-        PATH=os.pathsep.join([str(py.parent), str(toolkit / "bin"), env.get("PATH", "")]),
-        LD_LIBRARY_PATH=os.pathsep.join(filter(None, [*libdirs, env.get("LD_LIBRARY_PATH")])),
-        LIBRARY_PATH=os.pathsep.join(filter(None, [str(toolkit / "lib"), str(toolkit / "lib64"), env.get("LIBRARY_PATH")])),
-        MAX_JOBS="2", FLASHINFER_JIT_VERBOSE="1", TLLM_WORKER_USE_SINGLE_PROCESS="1",
-        TRT_LLM_DISABLE_LOAD_WEIGHTS_IN_PARALLEL="1", TRTLLM_SKIP_KV_CACHE_ESTIMATION="1",
-        HF_HUB_DISABLE_TELEMETRY="1", PYTORCH_ALLOC_CONF="expandable_segments:True",
-    )
+    env, toolkit, _ = runtime_environment(cfg, toolkit, bootstrap=True)
     patch = run.output / "ple_cpu_offload.json"
     run.logged("cpu-ple-patch", [py, SUPPORT / "patch_ple.py", wheel, patch], env=env, timeout=120)
     env["TRTLLM_PLE_LOADER_PATCH_SHA256"] = json.loads(patch.read_text())["sha256"]

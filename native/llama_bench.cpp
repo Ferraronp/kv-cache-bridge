@@ -33,7 +33,11 @@ void require(bool ok, const char * detail) {
 }
 void cuda_check(int result) { require(result == 0, kv_error()); }
 
+#ifdef KV_EXPERIMENTS
+constexpr uint32_t max_prompt = 32768;
+#else
 constexpr uint32_t max_prompt = 4096;
+#endif
 constexpr uint32_t swa_window = 512;
 constexpr uint32_t kv_sections = 48;
 constexpr uint32_t max_slot_bytes = 16384 * max_prompt + 40960 * swa_window;
@@ -177,14 +181,14 @@ struct Batch {
     explicit Batch(int capacity) : value(llama_batch_init(capacity, 0, 1)) {}
     ~Batch() { llama_batch_free(value); }
 
-    void eval(llama_context * ctx, const llama_token * tokens, int count, llama_pos start) {
+    void eval(llama_context * ctx, const llama_token * tokens, int count, llama_pos start, bool want_logits = true) {
         value.n_tokens = count;
         for (int i = 0; i < count; ++i) {
             value.token[i] = tokens[i];
             value.pos[i] = start + i;
             value.n_seq_id[i] = 1;
             value.seq_id[i][0] = 0;
-            value.logits[i] = i == count - 1;
+            value.logits[i] = want_logits && i == count - 1;
         }
         require(llama_decode(ctx, value) == 0, "llama_decode failed");
         llama_synchronize(ctx);
@@ -318,8 +322,9 @@ double warmup(llama_context * ctx, const llama_vocab * vocab, const Path & path,
 
 void decode_request(llama_context * ctx, const llama_vocab * vocab, const Mapping * mapping,
                     const Path & dir, int context, int steps, size_t arena_bytes,
-                    const std::string & command) {
-    const bool diagnostic = command == "DIAG";
+                    const std::string & command, bool first_reply = false) {
+    const bool native_diagnostic = command == "NATIVE_DIAG_INTERNAL";
+    const bool diagnostic = command == "DIAG" || native_diagnostic;
     const bool dump = command == "DUMP";
     const Input input(dir / "request.bin");
     const auto n = static_cast<int>(input.prompt.size());
@@ -348,7 +353,9 @@ void decode_request(llama_context * ctx, const llama_vocab * vocab, const Mappin
         kernels = placement.kernels;
     }
     auto mem = llama_get_memory(ctx);
-    require(llama_memory_seq_pos_min(mem, 0) == input.swa_first && llama_memory_seq_pos_max(mem, 0) == n - 1,
+    const auto first_pos = llama_memory_seq_pos_min(mem, 0);
+    require((native_diagnostic ? first_pos >= 0 && first_pos <= input.swa_first : first_pos == input.swa_first) &&
+            llama_memory_seq_pos_max(mem, 0) == n - 1,
             "Restored SWA position range disagrees with the prompt");
     const double placement_ms = ms(placement_start);
 
@@ -381,13 +388,17 @@ void decode_request(llama_context * ctx, const llama_vocab * vocab, const Mappin
         const float * logits = logits_at_last(ctx);
         bool suppressed;
         llama_token prediction = greedy(vocab, logits, suppressed);
-        if (i == 0) first_ms = ms(start);
+        if (i == 0) {
+            first_ms = ms(start);
+            if (first_reply) std::cout << "FIRST_LLAMA " << prediction << std::endl;
+        }
         generated.push_back(prediction);
         if (suppressed) eog_steps.push_back(i);
         token = input.forced.empty() ? prediction : input.forced[i];
         if (diagnostic) raw.write(reinterpret_cast<const char *>(logits), vocab_size * sizeof(float));
     }
     const double elapsed = ms(start);
+    if (first_reply) std::cout << "GENERATED" << std::endl;
     if (diagnostic) {
         raw.flush();
         require(raw.good(), "Writing full logits failed");
@@ -425,6 +436,10 @@ void decode_request(llama_context * ctx, const llama_vocab * vocab, const Mappin
     require(out.good(), "Writing llama.cpp report failed");
 }
 
+#ifdef KV_EXPERIMENTS
+#include "llama_experiments.inc"
+#endif
+
 int main(int argc, char ** argv) try {
     load_backends();
     if (argc == 2 && std::string(argv[1]) == "--check-libraries") {
@@ -460,6 +475,9 @@ int main(int argc, char ** argv) try {
     auto model = std::unique_ptr<llama_model, decltype(&llama_model_free)>(
         llama_model_load_from_file(argv[1], params), llama_model_free);
     require(model != nullptr, "Could not load base GGUF");
+#ifdef KV_EXPERIMENTS
+    require(context <= llama_model_n_ctx_train(model.get()), "Context exceeds the GGUF training context");
+#endif
     const auto * vocab = llama_model_get_vocab(model.get());
 
     auto cp = llama_context_default_params();
@@ -520,6 +538,25 @@ int main(int argc, char ** argv) try {
             plan.file.close();
             require(plan.file.good(), "Could not write receive metadata");
             std::cout << "PLANNED " << ms(begin) << std::endl;
+#ifdef KV_EXPERIMENTS
+        } else if (cmd == "NATIVE" || cmd == "NATIVE_KV" || cmd == "NATIVE_DIAG") {
+            require(resident && !pending, "Native request requires an empty sequence");
+            native_request(ctx.get(), vocab, dir, context, steps, cmd);
+        } else if (cmd == "SNAPSHOT") {
+            require(resident && pending, "Snapshot requires a live imported sequence");
+            snapshot_kv(ctx.get(), dir);
+            std::cout << "SNAPSHOT" << std::endl;
+        } else if (cmd == "HYBRID" || cmd == "HYBRID_DIAG") {
+            const Input ready(dir / "request.bin");
+            require(resident && pending && ready.prompt == pending->prompt &&
+                    ready.metadata == pending->metadata && ready.target_bytes == pending->target_bytes,
+                    "Live placement does not match the prepared slot");
+            pending.reset();
+            require(steps > 1, "Hybrid timing requires at least two generated tokens");
+            const bool diag = cmd == "HYBRID_DIAG";
+            decode_request(ctx.get(), vocab, nullptr, dir, context, steps - 1, 0, diag ? "DIAG" : "RUN", !diag);
+            std::cout << "DONE" << std::endl;
+#endif
 #endif
         } else if (cmd == "RUN" || cmd == "DIAG" || cmd == "DUMP") {
 #ifdef KV_RESIDENT

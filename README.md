@@ -20,6 +20,8 @@ The llama.cpp reader reserves real KV slots and exports their device allocations
 
 The first launch caches the patched llama.cpp adapter and uses the official CUDA 12.8 backend assets. Before loading weights, the preflight checks an FP8 round-trip and a device-to-device copy at a nonzero offset in another process's CUDA allocation. A full GPU run is pending on L4. Available VRAM depends on model allocations, KV context and CUDA workspace.
 
+For additional benchmarks in an existing Colab session, see the [SM89 experiment guide (Russian)](docs/sm89-experiments.ru.md).
+
 ## Motivation
 
 Prefill and decode have different computational characteristics. Prefill processes the input sequence in parallel, whereas autoregressive decode repeatedly processes new tokens and accesses model weights and cached attention state.

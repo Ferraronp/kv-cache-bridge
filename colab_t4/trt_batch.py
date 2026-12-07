@@ -18,6 +18,8 @@ outdir.mkdir(parents=True, exist_ok=True)
 model_dir = sys.argv[2]
 cfg = json.loads(Path(sys.argv[3]).read_text())
 resident = cfg.get("resident", False)
+experiment = cfg.get("experiment", False)
+context = cfg.get("context", T512_CONTEXT) if experiment else T512_CONTEXT
 source_format = cfg.get("source_format", "fp16")
 if source_format not in {"fp16", "fp8"} or (source_format == "fp8" and not resident):
     raise ValueError("FP8 KV requires resident mode")
@@ -30,7 +32,7 @@ os.environ.update(TLLM_WORKER_USE_SINGLE_PROCESS="1", TRTLLM_SKIP_KV_CACHE_ESTIM
 status = {
     "stage": "begin", "backend": "VANILLA", "profile": "sm86-sm89", "model_dir": model_dir,
     "kv_cache_dtype": source_format, "fp8_scale": 1.0 if source_format == "fp8" else None, "attention_implementation": T512_ATTENTION,
-    "max_num_tokens": T512_CHUNK_TOKENS, "context": T512_CONTEXT, "chunked_prefill": True,
+    "max_num_tokens": T512_CHUNK_TOKENS, "context": context, "chunked_prefill": True,
     "cache_prefill_masks": True, "skip_multitoken_finite_check": True,
     "single_token_attention": "Math SDPA", "rmsnorm": "fused Triton FP16", "gelu": "PyTorch tanh",
 }
@@ -54,9 +56,10 @@ try:
     from . import v2_sdpa_bridge as bridge
     from .t512_rmsnorm import FusedRMSNorm
     from .resident_layout import SOURCE_TYPES, open_receive_plan, plan_page_writes, prompt_ids
+    from .experiment_transfer import destination_hash, transfer
 
     if cfg["prefill_chunk_tokens"] != T512_CHUNK_TOKENS or any(
-        case["length"] + 1 > T512_CONTEXT for case in cfg["cases"]
+        case["length"] + 1 > context for case in cfg["cases"]
     ):
         raise RuntimeError("The TRT request plan does not fit the T512 context or chunk budget")
     device = torch.cuda.get_device_properties(0)
@@ -66,6 +69,8 @@ try:
 
     config = ModelConfig.from_pretrained(model_dir, trust_remote_code=False)
     txt = config.pretrained_config
+    if experiment and context > txt.max_position_embeddings:
+        raise RuntimeError("TRT context exceeds the checkpoint's position budget")
     quant_algo = config.quant_config.quant_algo
     kv_quant_algo = config.quant_config.kv_cache_quant_algo
     status.update(model_quant_algo=str(quant_algo), checkpoint_kv_quant_algo=str(kv_quant_algo))
@@ -110,12 +115,12 @@ try:
     source_dtype = torch.float8_e4m3fn if source_format == "fp8" else torch.float16
     llm = LLM(
         model=model_dir, backend="pytorch", dtype="float16", tensor_parallel_size=1,
-        max_batch_size=1, max_seq_len=T512_CONTEXT, max_num_tokens=T512_CHUNK_TOKENS,
+        max_batch_size=1, max_seq_len=context, max_num_tokens=T512_CHUNK_TOKENS,
         enable_chunked_prefill=True,
         kv_cache_config=KvCacheConfig(
             use_kv_cache_manager_v2=True, enable_block_reuse=False, host_cache_size=0,
             free_gpu_memory_fraction=cfg["kv_pool_fraction"],
-            max_tokens=T512_CONTEXT + SWA_WINDOW if resident else None,
+            max_tokens=context + SWA_WINDOW if resident else None,
             dtype="fp8" if source_format == "fp8" else "auto",
         ),
         attn_backend="VANILLA", cuda_graph_config=None, torch_compile_config=None,
@@ -139,10 +144,10 @@ try:
         [{"role": "user", "content": f"Придумай абзац рассказа на тему {topic}."}],
         tokenize=False, add_generation_prompt=True,
     )
-    warm_ids = token.encode(warm, add_special_tokens=False)
+    warm_ids = cfg.get("warm_ids") or token.encode(warm, add_special_tokens=False)
     write("warm_prompt.json", {"token_ids": warm_ids, "text": topic})
     before_warmup = norm.calls
-    llm.generate(warm_ids, SamplingParams(max_tokens=2, temperature=0, ignore_eos=True), use_tqdm=False)
+    llm.generate(warm_ids, SamplingParams(max_tokens=cfg.get("warm_steps", 1) + 1, temperature=0, ignore_eos=True), use_tqdm=False)
     status["rmsnorm_warmup_calls"] = norm.calls - before_warmup
     if status["rmsnorm_warmup_calls"] == 0:
         raise RuntimeError("The T512 model did not use fused RMSNorm during the warmup")
@@ -171,7 +176,7 @@ try:
         status["layer_to_source"] = sources
         return sources
 
-    def capture_pages(meta, destination, n, range_name):
+    def capture_pages(meta, destination, n, range_name, case):
         offsets, fp16_bytes = export_layout(n)
         elem_size = 1 if source_format == "fp8" else 2
         payload_bytes = fp16_bytes // 2 * elem_size
@@ -206,6 +211,32 @@ try:
             entries.append({"layer": layer, "attention_type": layers[layer],
                             "positions_start": start, "positions_count": n - start,
                             "page_ids": [pid for pid, _, _, _ in spans], "physical_view_shape": list(buf.shape)})
+        if experiment:
+            timings = {}
+            for route in case["routes"]:
+                torch.cuda.nvtx.range_push(f"kv_experiment_convert/{case['id']}/{route}")
+                try:
+                    timing = transfer(dev, Path(cfg["control"]), destination, pages, n, case["pair"],
+                                      SOURCE_TYPES[source_format], elem_size, route)
+                finally:
+                    torch.cuda.nvtx.range_pop()
+                if case.get("verify_bytes"):
+                    torch.cuda.nvtx.range_push("kv_experiment_diagnostic")
+                    try:
+                        timing["destination_sha256"] = destination_hash(dev, destination)
+                    finally:
+                        torch.cuda.nvtx.range_pop()
+                timings[route] = timing
+            if case.get("verify_pages"):
+                for layer, entry in enumerate(entries):
+                    ids = manager.get_batch_cache_indices([reqs[0]], layer_idx=layer)[0]
+                    spans = page_spans(ids, position_start(layer, n), n, page_size,
+                                       entry["physical_view_shape"][0], layer)
+                    if [pid for pid, *_ in spans] != entry["page_ids"]:
+                        raise RuntimeError("Source TRT page table changed during synchronized transfer")
+            return {"runtime_kv_dtype": str(source_dtype), "layout_used": "NHD", "layers": entries,
+                    "tokens_per_block": page_size, "source_pages_revalidated": bool(case.get("verify_pages")),
+                    "routes": timings}
         export_time = {}
         copies = kernels = 0
         target_bytes = payload_bytes
@@ -235,7 +266,7 @@ try:
 
     def timed_forward(self, *args, **kwargs):
         case, ids, destination, record = active
-        if "snapshot" in record:
+        if record.get("prefill_done"):
             return original_forward(self, *args, **kwargs)
         meta = kwargs.get("attn_metadata", args[0] if args else None)
         actual_ids = kwargs.get("input_ids", args[1] if len(args) > 1 else None)
@@ -259,28 +290,66 @@ try:
             torch.cuda.nvtx.range_pop()
         wall_ms = (time.perf_counter() - prefill_start) * 1000
         gpu_ms = start.elapsed_time(end)
-        if actual_ids.detach().reshape(-1).tolist() != ids[begin:end_pos]:
-            raise RuntimeError("Token IDs seen by TRT differ from the expected chunk")
-        if positions is None or positions.detach().reshape(-1).tolist() != list(range(begin, end_pos)):
-            raise RuntimeError("TRT positions differ from the expected absolute chunk positions")
+        if experiment:
+            torch.cuda.nvtx.range_push("kv_experiment_metadata")
+        try:
+            if actual_ids.detach().reshape(-1).tolist() != ids[begin:end_pos]:
+                raise RuntimeError("Token IDs seen by TRT differ from the expected chunk")
+            if positions is None or positions.detach().reshape(-1).tolist() != list(range(begin, end_pos)):
+                raise RuntimeError("TRT positions differ from the expected absolute chunk positions")
+        finally:
+            if experiment:
+                torch.cuda.nvtx.range_pop()
         record["prefill_chunks"].append({"start": begin, "stop": end_pos, "wall_ms": wall_ms, "cuda_event_ms": gpu_ms})
         record["processed"] = end_pos
         if end_pos == len(ids):
-            record["snapshot"] = capture_pages(meta, destination, len(ids), f"{'kv_live_place' if resident else 'kv_trt_export'}/{case['id']}")
+            record["prefill_done"] = True
+            if destination is not None:
+                record["snapshot"] = capture_pages(
+                    meta, destination, len(ids), f"{'kv_live_place' if resident else 'kv_trt_export'}/{case['id']}", case)
         return logits
 
     def prefill(case, destination):
         global active
-        ids = prompt_ids(case["length"])
+        ids = prompt_ids(case["length"], case.get("variant", 0))
         record = {**case, "prompt_ids": ids, "processed": 0, "prefill_chunks": []}
         active = (case, ids, destination, record)
         before = time.perf_counter()
-        result = llm.generate(ids, SamplingParams(max_tokens=1, temperature=0), use_tqdm=False)
-        record["request_first_token_wall_ms"] = (time.perf_counter() - before) * 1000
+        if experiment:
+            steps = case["steps"] if destination is None else 1
+            if len(ids) + steps > context:
+                raise ValueError("Request plus generated tokens exceeds TRT context")
+            result = llm.generate_async(ids, SamplingParams(max_tokens=steps, temperature=0, ignore_eos=True,
+                                                           detokenize=False),
+                                        streaming=True)
+            first = None
+            last = None
+            for update in result:
+                if update.outputs and update.outputs[0].token_ids:
+                    tokens = update.outputs[0].token_ids
+                    if first is None:
+                        first = time.perf_counter()
+                        print(f"FIRST {int(tokens[0])}", flush=True, file=protocol)
+                    if last is None and len(tokens) == steps:
+                        last = time.perf_counter()
+                        if destination is None:
+                            print("GENERATED", flush=True, file=protocol)
+            if first is None or last is None:
+                raise RuntimeError("TRT did not stream the expected number of tokens")
+            finished = last
+        else:
+            steps = 1
+            result = llm.generate(ids, SamplingParams(max_tokens=1, temperature=0), use_tqdm=False)
+            first = finished = time.perf_counter()
+        record["request_first_token_wall_ms"] = (first - before) * 1000
+        record["request_total_wall_ms"] = (finished - before) * 1000
+        record["request_decode_wall_ms"] = (finished - first) * 1000
         output = result.outputs[0]
-        if "snapshot" not in record or len(output.token_ids) != 1 or list(result.prompt_token_ids) != ids:
-            raise RuntimeError(f"{case['id']}: expected one KV placement and one generated token")
+        if (not record.get("prefill_done") or (destination is not None and "snapshot" not in record)
+                or len(output.token_ids) != steps or list(result.prompt_token_ids) != ids):
+            raise RuntimeError(f"{case['id']}: incomplete or inconsistent TRT request")
         record.update(first_token=int(output.token_ids[0]), first_token_text=output.text,
+                      output_tokens=list(map(int, output.token_ids)),
                       prefill_model_wall_ms=sum(x["wall_ms"] for x in record["prefill_chunks"]),
                       prefill_cuda_event_ms=sum(x["cuda_event_ms"] for x in record["prefill_chunks"]))
         active = None
@@ -296,17 +365,20 @@ try:
                 command = line.strip()
                 if command == "QUIT":
                     break
-                if command != "PREFILL":
+                if command not in (("PREFILL", "NATIVE") if experiment else ("PREFILL",)):
                     raise ValueError(f"Unknown resident TRT command: {command}")
                 case = json.loads((control / "live_case.json").read_text())
                 map_start = time.perf_counter()
-                with open_receive_plan(dev, control / "receive.bin", case["length"], case.pop("pair")) as destinations:
-                    map_ms = (time.perf_counter() - map_start) * 1000
-                    result = prefill(case, destinations)
-                    close_start = time.perf_counter()
-                result["ipc_map_wall_ms"] = map_ms + (time.perf_counter() - close_start) * 1000
+                if command == "NATIVE":
+                    result = prefill(case, None)
+                else:
+                    with open_receive_plan(dev, control / "receive.bin", case["length"], case["pair"]) as destinations:
+                        map_ms = (time.perf_counter() - map_start) * 1000
+                        result = prefill(case, destinations)
+                        close_start = time.perf_counter()
+                    result["ipc_map_wall_ms"] = map_ms + (time.perf_counter() - close_start) * 1000
                 save_json(control / "trt_result.json", result)
-                print("PLACED", flush=True, file=protocol)
+                print("PLACED" if command == "PREFILL" else "DONE", flush=True, file=protocol)
         else:
             records = []
             with dev.opened(cfg["ipc_a"], cfg["uuid"]) as a:

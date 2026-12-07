@@ -85,18 +85,27 @@ def llama_worker(args, log, timeout, *, on_error=None, env=None):
                 raise RuntimeError(f"{log.name}: expected {expected}, got {reply!r}\n{tail}")
             return reply.split(maxsplit=1)[1:]
 
+        stopped = False
+
         def stop():
+            nonlocal stopped
+            stopped = True
             if proc.poll() is None:
-                os.killpg(proc.pid, signal.SIGKILL)
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
                 proc.wait()
 
         receive.stop = stop
         try:
             yield receive
-            proc.stdin.write("QUIT\n")
-            proc.stdin.flush()
-            if proc.wait(timeout=45):
-                raise RuntimeError(f"{log.name}: worker exited {proc.returncode}")
+            if not stopped:
+                if proc.poll() is None:
+                    proc.stdin.write("QUIT\n")
+                    proc.stdin.flush()
+                if proc.wait(timeout=45):
+                    raise RuntimeError(f"{log.name}: worker exited {proc.returncode}")
         except BaseException:
             if on_error:
                 on_error()

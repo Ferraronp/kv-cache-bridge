@@ -1,0 +1,134 @@
+"""CPU-only checks for the resident experiment routes and benchmark controls."""
+from contextlib import contextmanager
+from pathlib import Path
+import sqlite3
+from tempfile import TemporaryDirectory
+import unittest
+
+from colab_t4.bench_layout import TYPE, plan
+from colab_t4.experiment_audit import audit
+from colab_t4.experiment_transfer import ROUTES, destination_hash, transfer
+from colab_t4.experiments import LENGTHS, EXTENDED, rotate_routes
+from colab_t4.kv_layout import GLOBAL, SWA, SWA_WINDOW, position_start, row_bytes
+from colab_t4.resident_layout import SOURCE_TYPES, TARGET_FORMATS, prompt_ids
+
+
+class Memory:
+    """Test buffer addressing and operation order with byte-addressable fake memory."""
+
+    def __init__(self):
+        self.regions = {}
+        self.offset = 0x1000
+
+    def new(self, n):
+        p = self.offset
+        self.regions[p] = bytearray(n)
+        self.offset += n + 64
+        return p
+
+    @contextmanager
+    def allocate(self, n, _):
+        start = self.new(n)
+        try:
+            yield start
+        finally:
+            del self.regions[start]
+
+    def view(self, p, n):
+        for start, data in self.regions.items():
+            if start <= p and p + n <= start + len(data):
+                return memoryview(data)[p - start:p - start + n]
+        raise AssertionError(f"Invalid address or span: {p:#x}/{n}")
+
+    def download(self, p, n):
+        return self.view(p, n)
+
+    @contextmanager
+    def live_phase(self, _, metrics):
+        def write(dst, src, values, size, src_type, dst_type):
+            if src_type == dst_type:
+                self.view(dst, size)[:] = self.view(src, size)
+            else:
+                # Deterministic mock conversion. This tests routing, not CUDA arithmetic.
+                _, _, src_width = next(spec for spec in TYPE.values() if spec[0] == src_type)
+                source = self.view(src, values * src_width)
+                units = values // 32
+                out = b"".join(bytes([b]) * (size // units) for b in source[::32 * src_width])
+                self.view(dst, size)[:] = out
+
+        yield write
+        metrics.update(cuda_event_ms=2, wall_ms=3)
+
+
+class ExperimentsTest(unittest.TestCase):
+    def test_routes_share_bytes_with_split_source_and_destination(self):
+        n = 82
+        for src_type in SOURCE_TYPES.values():
+            elem = 2 if src_type == TYPE["f16"][0] else 1
+            for pair in TARGET_FORMATS.values():
+                with self.subTest(src_type=src_type, pair=pair):
+                    dev, locations, pages = Memory(), {}, {}
+                    for layers in (GLOBAL, SWA):
+                        for kind, name in enumerate(pair):
+                            dtype, block, packed = TYPE[name]
+                            for layer in layers:
+                                section = layer, kind
+                                values = row_bytes(layer) // 2
+                                width = values * elem
+                                first = dev.new(41 * width)
+                                second = dev.new(41 * width)
+                                for base, position in ((first, 0), (second, 41)):
+                                    data = b"".join(bytes([layer + kind + i]) * width for i in range(position, position + 41))
+                                    dev.view(base, len(data))[:] = data
+                                pages[section] = [(0, 41, first, elem), (41, 41, second, elem)]
+                                dst_width = values // block * packed
+                                locations[section] = [(0, 53, dev.new(53 * dst_width), dst_width, dtype),
+                                                      (53, 29, dev.new(29 * dst_width), dst_width, dtype)]
+                    hashes = []
+                    for route in ROUTES:
+                        result = transfer(dev, Path("."), locations, pages, n, pair, src_type, elem, route)
+                        hashes.append(destination_hash(dev, locations))
+                        self.assertEqual(result["destination_payload_bytes"], plan(n, pair)[2])
+                        self.assertEqual(result["intermediate_requested_bytes"], {
+                            "direct": 0, "a": result["source_payload_bytes"],
+                            "ab": result["source_payload_bytes"] + result["destination_payload_bytes"],
+                        }[route])
+                        self.assertEqual(result["effective_conversion_gb_s"],
+                                         (result["source_payload_bytes"] + result["destination_payload_bytes"]) / 2e6)
+                    self.assertEqual(len(set(hashes)), 1)
+
+    def test_window_edges_and_long_controls(self):
+        for n in LENGTHS + EXTENDED:
+            for pair in TARGET_FORMATS.values():
+                metadata, placements, count = plan(n, pair)
+                self.assertEqual(len(placements), 48)
+                self.assertEqual(sum(p.target_bytes for p in placements), count)
+                self.assertEqual(len(metadata), 2 * 24 + 48 * 12 + 12 * (n + min(n, SWA_WINDOW)))
+                self.assertEqual(position_start(SWA[0], n), max(0, n - SWA_WINDOW))
+            self.assertEqual(len(prompt_ids(n, 1)), n)
+            self.assertNotEqual(prompt_ids(n, 1), prompt_ids(n, 2))
+        rotations = [rotate_routes(ROUTES, 513, rep, 1) for rep in range(1, 4)]
+        self.assertEqual({order[0] for order in rotations}, set(ROUTES))
+
+    def test_audit_excludes_metadata_and_fails_on_host_copy_in_conversion(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "fixture.sqlite"
+            with sqlite3.connect(path) as db:
+                db.executescript("""
+                    CREATE TABLE NVTX_EVENTS(start,end,text);
+                    CREATE TABLE CUPTI_ACTIVITY_KIND_MEMCPY(start,end,copyKind,bytes);
+                    INSERT INTO NVTX_EVENTS VALUES (0,10,'kv_experiment_convert/case/direct'),
+                                                  (10,20,'kv_experiment_metadata');
+                    INSERT INTO CUPTI_ACTIVITY_KIND_MEMCPY VALUES (3,4,8,42),(13,14,2,5);
+                """)
+            rows = [{"id": "case", "transfer": {"route": "direct", "d2d_bytes": 42}}]
+            report = audit(path, rows)
+            self.assertEqual(report["status"], "passed")
+            self.assertEqual(report["metadata_bytes_by_cupti_kind"], {2: 5})
+            with sqlite3.connect(path) as db:
+                db.execute("INSERT INTO CUPTI_ACTIVITY_KIND_MEMCPY VALUES (5,6,2,17)")
+            self.assertEqual(audit(path, rows)["status"], "failed")
+
+
+if __name__ == "__main__":
+    unittest.main()

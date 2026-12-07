@@ -7,6 +7,7 @@ SWA = tuple(layer for layer in range(24) if layer not in GLOBAL)
 KINDS = ("k", "v")
 SWA_WINDOW = 512
 MAX_PROMPT_TOKENS = 4096
+MAX_EXPERIMENT_PROMPT = 32768
 ALIGNMENT = 2 * 1024**2
 
 
@@ -19,7 +20,7 @@ def position_start(layer, n):
 
 
 def export_layout(n):
-    if not 2 <= n <= MAX_PROMPT_TOKENS:
+    if not 2 <= n <= MAX_EXPERIMENT_PROMPT:
         raise ValueError(f"Unsupported prompt length {n}")
     offsets = {}
     cursor = 0
