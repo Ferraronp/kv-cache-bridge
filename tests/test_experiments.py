@@ -18,6 +18,7 @@ from colab_t4.experiments import LENGTHS, EXTENDED, rotate_routes
 from colab_t4.kv_layout import GLOBAL, SWA, SWA_WINDOW, position_start, row_bytes, save_json
 from colab_t4.resident_layout import SOURCE_TYPES, TARGET_FORMATS, prompt_ids
 from colab_t4.run_bench import llama_worker
+from colab_t4.workflow import stream_logged
 
 
 class Memory:
@@ -75,9 +76,10 @@ class ExperimentsTest(unittest.TestCase):
             model = output / "model"
             for mode in ("single-pass", "direct-kv", "chunked"):
                 chunked = mode == "chunked"
-                with self.subTest(mode=mode), patch.object(Run, "logged") as logged:
-                    def fake_worker(name, args, **kwargs):
+                with self.subTest(mode=mode), patch.object(prefill_smoke, "stream_logged") as streamed:
+                    def fake_worker(args, log, env, timeout):
                         control = prefill_smoke.read_json(args[-1])
+                        self.assertEqual(log, output / f"{mode}.log")
                         self.assertTrue(control["prefill_only"])
                         self.assertEqual(control["prefill_mode"], mode)
                         self.assertEqual(control["chunked_prefill"], chunked)
@@ -95,13 +97,41 @@ class ExperimentsTest(unittest.TestCase):
                             "torch_peak_allocated_mib": 10.0, "torch_peak_reserved_mib": 12.0,
                         } for case in control["cases"]]
                         save_json(folder / "prefill_captures.json", captures)
+                        return 0
 
-                    logged.side_effect = fake_worker
+                    streamed.side_effect = fake_worker
                     records = prefill_smoke.run_worker(run, {}, model, mode)
-                    logged.assert_called_once()
+                    streamed.assert_called_once()
                     summary = prefill_smoke.summarize(records)
                     self.assertEqual(summary[-1]["first_tokens"], [42, 42])
                     self.assertEqual(summary[-1]["prefill_wall_ms"], 1.5)
+
+    def test_worker_output_reaches_notebook_before_exit(self):
+        with TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            marker = output / "seen"
+            log = output / "worker.log"
+            worker = """
+import sys
+import time
+from pathlib import Path
+marker = Path(sys.argv[1])
+print("loading", flush=True)
+deadline = time.monotonic() + 5
+while not marker.exists():
+    if time.monotonic() > deadline:
+        raise SystemExit(3)
+    time.sleep(0.01)
+print("finished", flush=True)
+"""
+            def show(line, **kwargs):
+                if line == "loading\n":
+                    marker.touch()
+
+            with patch("builtins.print", side_effect=show):
+                code = stream_logged([sys.executable, "-u", "-c", worker, marker], log, None, 10)
+            self.assertEqual(code, 0)
+            self.assertEqual(log.read_text(), "loading\nfinished\n")
 
     def test_short_hybrid_compares_three_pipelines_in_one_resident_pair(self):
         with TemporaryDirectory() as tmp:

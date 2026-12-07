@@ -9,6 +9,7 @@ from .config import STATE_DIR, TRT_PREFILL_MODES, Config, Run, prefill_controls
 from .experiment_assets import probe, reuse_cuda, reuse_models, reuse_trt, reuse_trt_checkpoint
 from .experiments import WARM_IDS, Settings, Suite, Vram
 from .ipc_util import read_json
+from .workflow import stream_logged
 
 LENGTHS = (82, 512, 513)
 REPEATS = 2
@@ -26,8 +27,12 @@ def run_worker(run, env, model, mode):
         "warm_ids": WARM_IDS, "warm_steps": 0, "cases": cases,
     })
     output = run.output / mode
-    run.logged(mode, [cfg.trt_python, "-u", "-m", "colab_t4.trt_batch", output, model, controls],
-               env=env, timeout=cfg.trt_timeout)
+    log = run.output / f"{mode}.log"
+    print(f"▶ {mode} → {log}", flush=True)
+    code = stream_logged([cfg.trt_python, "-u", "-m", "colab_t4.trt_batch", output, model, controls],
+                         log, env, cfg.trt_timeout)
+    if code:
+        raise RuntimeError(f"{mode} exited with code {code}. See {log}")
     return read_json(output / "prefill_captures.json")
 
 
@@ -36,6 +41,7 @@ def run_hybrid(run, env, model, gguf, mode):
         raise RuntimeError("The prepared resident CUDA adapter requires SM89")
     output = run.output / "hybrid"
     output.mkdir()
+    print(f"▶ hybrid ({mode}): checking the cached llama.cpp and IPC setup", flush=True)
     config = run.config
     hybrid_run = Run(config, output, run.sm)
     models = reuse_models(hybrid_run, model, gguf)
@@ -51,8 +57,11 @@ def run_hybrid(run, env, model, gguf, mode):
         suite = Suite(hybrid_run, settings, models, cuda, env, uuid, support, vram, fp8_supported)
         suite.context = context
         tmp = Path(work)
+        print(f"Hybrid: loading TRT. Log: {output / f'trt-{mode}.log'}", flush=True)
         with suite.trt(tmp, "fp16", context, LENGTHS, mode, prefill_mode=mode) as trt:
+            print(f"Hybrid: loading llama.cpp. Log: {output / 'llama-fp16.log'}", flush=True)
             with suite.llama(tmp, "fp16", context, "fp16", trt) as llama:
+                print("Hybrid: both engines ready, measuring 82, 512 and 513 tokens", flush=True)
                 suite.pair(trt, llama, tmp, LENGTHS, "fp16", "fp16", {}, False)
     records = (output / "measurements.jsonl").read_text().splitlines()
     return {"trt_prefill_mode": mode, "measurements": str(output / "measurements.jsonl"),
@@ -113,6 +122,7 @@ def main():
         variants += ("chunked",)
     run = Run.start(Config(lengths=LENGTHS, repeats=REPEATS, decode_tokens=4, warm_tokens=1,
                            trt_timeout=300, llama_timeout=180, output_root=args.output_root))
+    print("Checking the cached TRT runtime and checkpoint", flush=True)
     model = reuse_trt_checkpoint(run, args.trt_model)
     env = reuse_trt(run)
 

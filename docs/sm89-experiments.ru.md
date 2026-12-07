@@ -2,24 +2,42 @@
 
 ## Короткая проверка вариантов prefill
 
-Вставь одну ячейку в подготовленный Colab с L4. Она подхватит код из отдельной ветки и запустит его с теми же кешированными весами и TRT-окружением.
+В подготовленном Colab с L4 запусти только ячейку **Short prefill variants**. Она подхватит код из отдельной ветки и запустит его с кешированными весами и TRT-окружением. Ячейка **Prepare and run** относится к исходному бенчмарку переноса KV. Она нужна для первичной подготовки в свежем runtime.
 
 ```python
 from pathlib import Path
+import signal
 import subprocess as sp
 import sys
 
 VARIANTS = "all"  # @param ["single-pass", "direct-kv", "chunked", "hybrid", "all"]
 HYBRID_PREFILL = "direct-kv"  # @param ["single-pass", "direct-kv", "chunked"]
 
+
+def run_live(args, cwd=None):
+    with sp.Popen(args, cwd=cwd, stdout=sp.PIPE, stderr=sp.STDOUT,
+                  text=True, encoding="utf-8", errors="replace") as proc:
+        try:
+            for line in proc.stdout:
+                print(line, end="", flush=True)
+            code = proc.wait()
+        except KeyboardInterrupt:
+            proc.send_signal(signal.SIGINT)
+            raise
+    if code:
+        raise sp.CalledProcessError(code, args)
+
+
 base = Path("/content/kv-cache-bridge-l4")
-sp.run(["git", "-C", str(base), "fetch", "--no-tags", "origin", "l4-single-pass-prefill"], check=True)
+print("Fetching the prefill benchmark branch", flush=True)
+run_live(["git", "-C", str(base), "fetch", "--no-tags", "origin", "l4-single-pass-prefill"])
 rev = sp.check_output(["git", "-C", str(base), "rev-parse", "FETCH_HEAD"], text=True).strip()
 checkout = Path(f"/content/kv-prefill-{rev}")
 if not checkout.exists():
-    sp.run(["git", "-C", str(base), "worktree", "add", "--detach", str(checkout), rev], check=True)
-sp.run([sys.executable, "-u", "-m", "colab_t4.prefill_smoke", "--variants", VARIANTS,
-        "--hybrid-prefill", HYBRID_PREFILL], cwd=checkout, check=True)
+    run_live(["git", "-C", str(base), "worktree", "add", "--detach", str(checkout), rev])
+print(f"Running {VARIANTS} ({rev[:8]})", flush=True)
+run_live([sys.executable, "-u", "-m", "colab_t4.prefill_smoke", "--variants", VARIANTS,
+          "--hybrid-prefill", HYBRID_PREFILL], cwd=checkout)
 ```
 
 | Режим | Что измеряет |
