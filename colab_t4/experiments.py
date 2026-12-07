@@ -52,6 +52,7 @@ class Settings:
     stress_min_vram_delta_mib: int = 32
     trt_request_timeout: int = 180
     trt_progress: bool = False
+    kv_pool_tokens: int | None = None
 
     def __post_init__(self):
         for selected, allowed in ((self.groups, GROUPS), (self.lengths, LENGTHS + EXTENDED),
@@ -65,6 +66,8 @@ class Settings:
             raise ValueError("Use 2–128 generated tokens and positive repeat counts")
         if self.trt_request_timeout < 1:
             raise ValueError("Choose a positive TRT request timeout in seconds")
+        if self.kv_pool_tokens is not None and self.kv_pool_tokens < 1:
+            raise ValueError("Choose a positive KV pool token cap")
         if set(self.groups) & {"pipelines", "numerics", "stress", "architectures"}:
             if self.sources[0] != "fp16" or self.targets[0] != "fp16":
                 raise ValueError("Pipelines, architectures, numerics and stress require FP16 first for the baseline")
@@ -178,7 +181,9 @@ class Suite:
         self.append({**where, "status": "failed",
                      "oom_suspected": bool(re.search(r"out.of.memory|cudaMalloc.*fail|failed to allocate", reason, re.I)),
                      "traceback": reason})
-        print(f"failed {where}: {reason.splitlines()[-1]}", flush=True)
+        error = sys.exception()
+        message = str(error).partition("\n")[0]
+        print(f"failed {where}: {type(error).__name__}: {message}", flush=True)
 
     @contextmanager
     def trt(self, tmp, source, context, lengths, label):
@@ -190,6 +195,7 @@ class Suite:
                          "uuid": self.uuid, "bridge": str(self.cuda.bridge), "cubin": str(self.cuda.cubin),
                          "warm_seed": cfg.warm_seed, "warm_ids": WARM_IDS, "warm_steps": cfg.warm_tokens,
                          "trace_progress": self.s.trt_progress,
+                         "kv_pool_tokens": self.s.kv_pool_tokens,
                          "kv_pool_fraction": cfg.kv_pool_fraction, "prefill_chunk_tokens": cfg.prefill_chunk_tokens})
         args = [cfg.trt_python, "-u", "-m", "colab_t4.trt_batch", out, self.models.trt, path]
         with llama_worker(args, out.with_suffix(".log"), cfg.trt_timeout, env=self.env,
@@ -628,7 +634,7 @@ def settings_from_args(args):
                     stress_transfers=args.stress_transfers, extended=args.extended,
                     retain_diagnostics=args.retain_diagnostics, architecture_all_formats=args.architecture_all_formats,
                     numerics_lengths=values(args.numerics_lengths, int), trt_request_timeout=args.trt_request_timeout,
-                    trt_progress=args.trt_progress)
+                    trt_progress=args.trt_progress, kv_pool_tokens=args.kv_pool_tokens)
 
 
 def configure(args):
@@ -680,10 +686,14 @@ def execute(run, args, settings):
     finally:
         status["finished_utc"] = datetime.now(timezone.utc).isoformat()
         run.json("status.json", status)
+        if suite is not None:
+            print(f"Experiment {status['status']}: {suite.success} passed, {suite.failed} failed, "
+                  f"{suite.skipped} skipped", flush=True)
         if not args.prepare_only:
             summarize_run(run.output)
             if not args.no_zip and not args.profile_output:
                 print(f"Results ZIP: {archive_run(run.output)}", flush=True)
+    return 2 if suite.failed or not suite.success else 0
 
 
 def profiled(nsys, run, args):
@@ -724,6 +734,7 @@ def main():
     parser.add_argument("--tokens", default=128, type=int)
     parser.add_argument("--warm-tokens", default=16, type=int)
     parser.add_argument("--kv-pool-fraction", default=.12, type=float)
+    parser.add_argument("--kv-pool-tokens", type=int, help="Optional TRT V2 KV token cap for comparison")
     parser.add_argument("--stress-transfers", default=100, type=int)
     parser.add_argument("--trt-request-timeout", type=int, default=180, help="Seconds to wait for each TRT request reply")
     parser.add_argument("--trt-progress", action="store_true", help="Log TRT IPC and prefill stages for diagnosis")
@@ -745,8 +756,7 @@ def main():
         if nsys:
             return profiled(nsys, run, args)
         run.json("trace_audit.json", {"status": "unverified", "reason": "Nsight Systems is not installed"})
-    execute(run, args, settings)
-    return 0
+    return execute(run, args, settings) or 0
 
 
 if __name__ == "__main__":

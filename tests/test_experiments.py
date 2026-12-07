@@ -4,9 +4,13 @@ from pathlib import Path
 import sqlite3
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
+from colab_t4 import experiments
 from colab_t4.bench_layout import TYPE, plan
+from colab_t4.config import Config, Run
 from colab_t4.experiment_audit import audit
 from colab_t4.experiment_transfer import ROUTES, destination_hash, transfer
 from colab_t4.experiments import LENGTHS, EXTENDED, rotate_routes
@@ -146,6 +150,22 @@ threading.Event().wait()
                     self.assertEqual(worker("READY"), [])
                     worker("FIRST", "PREFILL")
             self.assertEqual(cleanup, [True])
+
+    def test_failed_experiment_returns_nonzero_and_preserves_report(self):
+        settings = experiments.Settings(("matrix",), (4096,), ("fp16",), ("fp16",), ("direct",),
+                                        1, 16, 100, False, False, False, (4096,))
+        args = SimpleNamespace(prepare_only=False, profile_output=None, no_zip=True,
+                               trt_model=None, gguf=None, kv_pool_fraction=.12)
+        with TemporaryDirectory() as tmp, patch.object(experiments, "reuse_trt"), \
+                patch.object(experiments, "reuse_cuda"), patch.object(experiments, "reuse_models"), \
+                patch.object(experiments, "probe", return_value=("uuid", {}, True)), \
+                patch.object(experiments, "Vram") as vram, patch.object(experiments, "Suite") as suite:
+            vram.return_value.__enter__.return_value = SimpleNamespace(error=None)
+            suite.return_value = SimpleNamespace(execute=lambda: None, failed=1, success=0, skipped=0)
+            out = Path(tmp)
+            rc = experiments.execute(Run(Config(), out, (8, 9)), args, settings)
+            self.assertEqual(rc, 2)
+            self.assertEqual(experiments.read_json(out / "status.json")["failed_rows"], 1)
 
 
 if __name__ == "__main__":

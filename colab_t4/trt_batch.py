@@ -50,6 +50,38 @@ def progress(case, stage, **detail):
     print(f"[TRT progress] {json.dumps(state)}", flush=True, file=sys.stderr)
 
 
+def watch_kv_admission(manager_type, get_active):
+    """Report the first V2 allocation refusal for each phase and chunk."""
+    originals = {}
+    seen = set()
+
+    def wrap(original, name):
+        def traced(manager, request, *args, **kwargs):
+            accepted = original(manager, request, *args, **kwargs)
+            active = get_active()
+            if not accepted and active is not None:
+                case, _, _, record = active
+                position = int(request.context_current_position)
+                key = case["id"], name, position
+                if key not in seen:
+                    seen.add(key)
+                    requested = args[0] if args else kwargs.get("num_tokens")
+                    cache = manager.kv_cache_map.get(request.py_request_id)
+                    progress(case, "kv_admission_refused", operation=name, processed=record["processed"],
+                             next_position=position, next_chunk_tokens=requested,
+                             request_capacity=cache.capacity if cache is not None else None,
+                             effective_context=manager.max_seq_len)
+            return accepted
+        return traced
+
+    for name in ("prepare_context", "resize_context"):
+        original = getattr(manager_type, name, None)
+        if original is not None:
+            originals[name] = original
+            setattr(manager_type, name, wrap(original, name))
+    return originals
+
+
 write("run_status.json", status)
 try:
     import torch
@@ -117,6 +149,8 @@ try:
     print("T512 Efficient SDPA and fused Triton RMSNorm probes passed", flush=True)
 
     status["stage"] = "model_loading"
+    pool_tokens = cfg.get("kv_pool_tokens") if resident else None
+    status.update(kv_pool_tokens_requested=pool_tokens, kv_pool_free_fraction=cfg["kv_pool_fraction"])
     write("run_status.json", status)
     print("Loading T512", model_dir, flush=True)
     t0 = time.perf_counter()
@@ -128,7 +162,9 @@ try:
         kv_cache_config=KvCacheConfig(
             use_kv_cache_manager_v2=True, enable_block_reuse=False, host_cache_size=0,
             free_gpu_memory_fraction=cfg["kv_pool_fraction"],
-            max_tokens=context + SWA_WINDOW if resident else None,
+            # V2 computes a byte quota from free_gpu_memory_fraction. A token
+            # cap is a separate constraint and is useful for explicit A/B runs.
+            max_tokens=pool_tokens,
             dtype="fp8" if source_format == "fp8" else "auto",
         ),
         attn_backend="VANILLA", cuda_graph_config=None, torch_compile_config=None,
@@ -283,6 +319,16 @@ try:
         end_pos = begin + (actual_ids.numel() if actual_ids is not None else 0)
         if not shared_sources:
             shared_sources.update(check_model_layout(self.model))
+            manager = meta.kv_cache_manager
+            effective = getattr(manager, "max_seq_len", None)
+            if effective is not None:
+                status["effective_kv_context"] = int(effective)
+                write("run_status.json", status)
+        effective = status.get("effective_kv_context")
+        steps = case["steps"] if experiment and destination is None else 1
+        if effective is not None and len(ids) + steps > effective:
+            raise RuntimeError(f"{case['id']}: requested {len(ids) + steps} tokens, "
+                               f"but the TRT V2 pool reports a context limit of {effective}")
         if not begin < end_pos <= min(len(ids), begin + T512_CHUNK_TOKENS):
             raise RuntimeError(f"{case['id']}: unexpected prefill chunk {begin}:{end_pos}")
         start = torch.cuda.Event(enable_timing=True)
@@ -370,6 +416,7 @@ try:
         active = None
         return record
 
+    admission_hooks = watch_kv_admission(KVCacheManagerV2, lambda: active) if cfg.get("trace_progress") else {}
     gm.Gemma4ForCausalLM.forward = timed_forward
     try:
         if resident:
@@ -408,6 +455,8 @@ try:
                     print(f"{case['id']}: full prefill, KV exported", flush=True)
     finally:
         gm.Gemma4ForCausalLM.forward = original_forward
+        for method, original in admission_hooks.items():
+            setattr(KVCacheManagerV2, method, original)
     status.update(stage="finished", status="cache_snapshot_ok", mask_cache=bridge.mask_cache_stats(),
                   rmsnorm_fused_calls=norm.calls)
     write("run_status.json", status)
