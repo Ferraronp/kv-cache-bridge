@@ -150,7 +150,12 @@ try:
     norm = FusedRMSNorm(gm, text_config)
     status["stage"] = "kernel_probes"
     write("run_status.json", status)
-    prompt_lengths = sorted({case["length"] for case in cfg["cases"]}) if context < T512_CONTEXT else None
+    prompt_lengths = None
+    if prefill_only or cfg.get("probe_planned_lengths") or context < T512_CONTEXT:
+        prompt_lengths = {case["length"] for case in cfg["cases"]}
+        if cfg.get("warm_ids"):
+            prompt_lengths.add(len(cfg["warm_ids"]))
+        prompt_lengths = sorted(prompt_lengths)
     bridge.probe_efficient(text_config, prefill_budget, lambda result: write("efficient_probe.json", result),
                            prompt_lengths=prompt_lengths)
     norm.probe(lambda result: write("rmsnorm_probe.json", result))

@@ -1,4 +1,4 @@
-"""Compare short TRT prefill variants and a resident hybrid on the prepared runtime."""
+"""Compare TRT prefill variants and a resident hybrid on the prepared runtime."""
 import argparse
 import json
 from pathlib import Path
@@ -14,7 +14,9 @@ from .resident_assets import prepare_resident_cuda
 from .trt_runtime import prepare_trt
 from .workflow import stream_logged
 
-LENGTHS = (82, 512, 513)
+SHORT_LENGTHS = (82, 512, 513)
+LONG_LENGTHS = (1024, 2048, 4096)
+LENGTH_SETS = {"short": SHORT_LENGTHS, "1k-4k": LONG_LENGTHS, "both": SHORT_LENGTHS + LONG_LENGTHS}
 REPEATS = 2
 VARIANTS = (*TRT_PREFILL_MODES, "hybrid")
 REPORT_KEYS = {"single-pass": "single_pass", "direct-kv": "direct_kv", "chunked": "chunked_512", "hybrid": "hybrid"}
@@ -44,7 +46,7 @@ def trt_assets(run, supplied_model, *, prepare_missing):
 def run_worker(run, env, model, mode):
     cfg = run.config
     cases = [{"id": f"{length}-{repeat}", "length": length, "repeat": repeat}
-             for repeat in range(1, REPEATS + 1) for length in LENGTHS]
+             for repeat in range(1, REPEATS + 1) for length in cfg.lengths]
     controls = run.json(f"{mode}.json", {
         "prefill_only": True, "context": cfg.context, **prefill_controls(mode, cfg.context),
         "kv_pool_fraction": cfg.kv_pool_fraction, "warm_seed": cfg.warm_seed,
@@ -87,20 +89,21 @@ def run_hybrid(run, env, model, gguf, mode, *, prepare_missing=False):
     uuid, support, fp8_supported = probe(hybrid_run, cuda, ("fp16",))
     if support["fp16"]["status"] != "passed":
         raise RuntimeError("The llama.cpp FP16 CUDA preflight failed. See the hybrid logs.")
-    settings = Settings(groups=("pipelines",), lengths=LENGTHS, sources=("fp16",), targets=("fp16",),
+    lengths = config.lengths
+    settings = Settings(groups=("pipelines",), lengths=lengths, sources=("fp16",), targets=("fp16",),
                         routes=("direct",), repeats=1, tokens=4, stress_transfers=1, extended=False,
-                        retain_diagnostics=False, architecture_all_formats=False, numerics_lengths=(513,))
+                        retain_diagnostics=False, architecture_all_formats=False, numerics_lengths=lengths)
     context = config.context
     with Vram() as vram, TemporaryDirectory(prefix="kv-prefill-hybrid-") as work:
         suite = Suite(hybrid_run, settings, models, cuda, env, uuid, support, vram, fp8_supported)
         suite.context = context
         tmp = Path(work)
         print(f"Hybrid: loading TRT. Log: {output / f'trt-{mode}.log'}", flush=True)
-        with suite.trt(tmp, "fp16", context, LENGTHS, mode, prefill_mode=mode) as trt:
+        with suite.trt(tmp, "fp16", context, lengths, mode, prefill_mode=mode, probe_planned_lengths=True) as trt:
             print(f"Hybrid: loading llama.cpp. Log: {output / 'llama-fp16.log'}", flush=True)
             with suite.llama(tmp, "fp16", context, "fp16", trt) as llama:
-                print("Hybrid: both engines ready, measuring 82, 512 and 513 tokens", flush=True)
-                suite.pair(trt, llama, tmp, LENGTHS, "fp16", "fp16", {}, False)
+                print(f"Hybrid: both engines ready, measuring {', '.join(map(str, lengths))} tokens", flush=True)
+                suite.pair(trt, llama, tmp, lengths, "fp16", "fp16", {}, False)
     records = (output / "measurements.jsonl").read_text().splitlines()
     return {"trt_prefill_mode": mode, "measurements": str(output / "measurements.jsonl"),
             "rows": [hybrid_summary(json.loads(line)) for line in records]}
@@ -116,9 +119,9 @@ def hybrid_summary(row):
     return summary
 
 
-def summarize(records):
+def summarize(records, lengths):
     rows = []
-    for length in LENGTHS:
+    for length in lengths:
         samples = [row for row in records if row["length"] == length]
         if len(samples) != REPEATS:
             raise RuntimeError(f"Expected {REPEATS} measurements for {length} tokens")
@@ -147,6 +150,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--variants", default="single-pass",
                         help=f"Comma-separated subset of {','.join(VARIANTS)}, or all")
+    parser.add_argument("--length-set", choices=LENGTH_SETS, default="short",
+                        help="short: 82/512/513, 1k-4k: 1024/2048/4096, both: all six lengths")
     parser.add_argument("--compare-chunked", action="store_true", help="Run the 512-token baseline too")
     parser.add_argument("--hybrid-prefill", choices=TRT_PREFILL_MODES, default="direct-kv")
     parser.add_argument("--prepare-missing", action="store_true", help="Download or build missing benchmark assets")
@@ -159,8 +164,10 @@ def main():
         parser.error(f"Choose unique variants from {', '.join(VARIANTS)}, or all")
     if args.compare_chunked and "chunked" not in variants:
         variants += ("chunked",)
-    run = Run.start(Config(lengths=LENGTHS, repeats=REPEATS, decode_tokens=4, warm_tokens=1,
+    lengths = LENGTH_SETS[args.length_set]
+    run = Run.start(Config(lengths=lengths, repeats=REPEATS, decode_tokens=4, warm_tokens=1,
                            trt_timeout=300, llama_timeout=180, output_root=args.output_root))
+    print(f"Prompt lengths: {', '.join(map(str, lengths))}", flush=True)
     print("Checking the cached TRT runtime and checkpoint", flush=True)
     model, env = trt_assets(run, args.trt_model, prepare_missing=args.prepare_missing)
 
@@ -172,7 +179,7 @@ def main():
                 result = run_hybrid(run, env, model, args.gguf, args.hybrid_prefill,
                                     prepare_missing=args.prepare_missing)
             else:
-                result = summarize(run_worker(run, env, model, variant))
+                result = summarize(run_worker(run, env, model, variant), lengths)
             report[REPORT_KEYS[variant]] = result
         except Exception as exc:
             failures[variant] = str(exc)

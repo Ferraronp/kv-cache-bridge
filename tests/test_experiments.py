@@ -157,10 +157,12 @@ class ExperimentsTest(unittest.TestCase):
                 with self.assertRaises(FileNotFoundError):
                     prefill_smoke.trt_assets(run, model, prepare_missing=True)
 
-    def test_short_prefill_runs_only_the_selected_worker(self):
+    def test_prefill_worker_and_summary_use_all_selected_lengths(self):
         with TemporaryDirectory() as tmp:
             output = Path(tmp)
-            run = Run(Config(lengths=prefill_smoke.LENGTHS, decode_tokens=1), output, (8, 9))
+            lengths = (82, 512, 513, 1024, 2048, 4096)
+            self.assertEqual(prefill_smoke.LENGTH_SETS["both"], lengths)
+            run = Run(Config(lengths=lengths, decode_tokens=1), output, (8, 9))
             model = output / "model"
             for mode in ("single-pass", "direct-kv", "chunked"):
                 chunked = mode == "chunked"
@@ -171,9 +173,9 @@ class ExperimentsTest(unittest.TestCase):
                         self.assertTrue(control["prefill_only"])
                         self.assertEqual(control["prefill_mode"], mode)
                         self.assertEqual(control["chunked_prefill"], chunked)
+                        self.assertEqual(control["context"], 4352)
                         self.assertEqual(control["prefill_chunk_tokens"], 512 if chunked else run.config.context)
-                        self.assertEqual([case["length"] for case in control["cases"]],
-                                         [82, 512, 513] * 2)
+                        self.assertEqual([case["length"] for case in control["cases"]], list(lengths) * 2)
                         self.assertEqual(control["warm_steps"], 0)
                         folder = args[-3]
                         folder.mkdir()
@@ -190,7 +192,8 @@ class ExperimentsTest(unittest.TestCase):
                     streamed.side_effect = fake_worker
                     records = prefill_smoke.run_worker(run, {}, model, mode)
                     streamed.assert_called_once()
-                    summary = prefill_smoke.summarize(records)
+                    summary = prefill_smoke.summarize(records, lengths)
+                    self.assertEqual([row["length"] for row in summary], list(lengths))
                     self.assertEqual(summary[-1]["first_tokens"], [42, 42])
                     self.assertEqual(summary[-1]["prefill_wall_ms"], 1.5)
 
@@ -221,9 +224,11 @@ print("finished", flush=True)
             self.assertEqual(code, 0)
             self.assertEqual(log.read_text(), "loading\nfinished\n")
 
-    def test_short_hybrid_compares_three_pipelines_in_one_resident_pair(self):
+    def test_hybrid_compares_three_pipelines_at_the_selected_long_lengths(self):
         with TemporaryDirectory() as tmp:
-            run = Run(Config(lengths=prefill_smoke.LENGTHS, decode_tokens=4), Path(tmp), (8, 9))
+            lengths = (1024, 2048, 4096)
+            self.assertEqual(prefill_smoke.LENGTH_SETS["1k-4k"], lengths)
+            run = Run(Config(lengths=lengths, decode_tokens=4), Path(tmp), (8, 9))
             with (
                 patch.object(prefill_smoke, "reuse_models"),
                 patch.object(prefill_smoke, "reuse_cuda"),
@@ -234,17 +239,20 @@ print("finished", flush=True)
                 suite = suite_class.return_value
 
                 def fake_pair(*args):
-                    row = {"length": 513, "pipeline": "hybrid", "prompt_tokens_reused": 513,
-                           "prompt_tokens_recomputed": 0, "prefill_chunks": [{"start": 0, "stop": 513}]}
+                    row = {"length": 4096, "pipeline": "hybrid", "prompt_tokens_reused": 4096,
+                           "prompt_tokens_recomputed": 0, "prefill_chunks": [{"start": 0, "stop": 4096}]}
                     path = run.output / "hybrid/measurements.jsonl"
                     path.write_text(json.dumps(row) + "\n")
 
                 suite.pair.side_effect = fake_pair
                 report = prefill_smoke.run_hybrid(run, {}, run.output / "model", None, "direct-kv")
                 self.assertEqual(suite_class.call_args.args[1].tokens, 4)
+                self.assertEqual(suite.trt.call_args.args[3], lengths)
+                self.assertTrue(suite.trt.call_args.kwargs["probe_planned_lengths"])
                 self.assertEqual(suite.trt.call_args.kwargs["prefill_mode"], "direct-kv")
-                self.assertEqual(suite.context, 768)
-                self.assertEqual(report["rows"][0]["forward_chunks"], [513])
+                self.assertEqual(suite.pair.call_args.args[3], lengths)
+                self.assertEqual(suite.context, 4352)
+                self.assertEqual(report["rows"][0]["forward_chunks"], [4096])
                 self.assertEqual(report["rows"][0]["prompt_tokens_recomputed"], 0)
 
     def test_routes_share_bytes_with_split_source_and_destination(self):

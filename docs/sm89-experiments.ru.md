@@ -11,6 +11,7 @@ import subprocess as sp
 import sys
 
 VARIANTS = "all"  # @param ["single-pass", "direct-kv", "chunked", "hybrid", "all"]
+LENGTH_SET = "short"  # @param ["short", "1k-4k", "both"]
 HYBRID_PREFILL = "direct-kv"  # @param ["single-pass", "direct-kv", "chunked"]
 PREPARE_MISSING = True  # @param {type:"boolean"}
 TRT_MODEL = ""  # @param {type:"string"}
@@ -44,9 +45,9 @@ rev = sp.check_output(["git", "-C", str(base), "rev-parse", "FETCH_HEAD"], text=
 checkout = Path(f"/content/kv-prefill-{rev}")
 if not checkout.exists():
     run_live(["git", "-C", str(base), "worktree", "add", "--detach", str(checkout), rev])
-print(f"Running {VARIANTS} ({rev[:8]})", flush=True)
+print(f"Running {VARIANTS} on {LENGTH_SET} ({rev[:8]})", flush=True)
 args = [sys.executable, "-u", "-m", "colab_t4.prefill_smoke", "--variants", VARIANTS,
-        "--hybrid-prefill", HYBRID_PREFILL]
+        "--length-set", LENGTH_SET, "--hybrid-prefill", HYBRID_PREFILL]
 if PREPARE_MISSING:
     args.append("--prepare-missing")
 if TRT_MODEL:
@@ -62,7 +63,7 @@ run_live(args, cwd=checkout)
 | `hybrid` | TRT prefill → FP16 KV через CUDA IPC → llama.cpp decode. В том же прогоне обе модели остаются в VRAM, пока отдельно измеряются нативные TRT и llama.cpp. |
 | `all` | Четыре режима последовательно. В гибриде используется выбранный `HYBRID_PREFILL`. |
 
-Длины промпта фиксированы на 82, 512 и 513 токенах. Каждый из трёх TRT-режимов делает по два замера и выдаёт один токен. Гибридный запуск делает по одному замеру на каждую из трёх конфигураций и выдаёт четыре токена. Окно локального attention Gemma‑4 равно 512 во всех режимах.
+`LENGTH_SET = "short"` проверяет 82, 512 и 513 токенов, `"1k-4k"` проверяет 1024, 2048 и 4096, а `"both"` включает все шесть длин. Каждый из трёх TRT-режимов делает по два замера и выдаёт один токен. Гибридный запуск делает по одному замеру на каждую из трёх конфигураций и выдаёт четыре токена. Окно локального attention Gemma‑4 равно 512 во всех режимах.
 
 Путь к `summary.json` печатается в конце. Для TRT там есть число и размеры проходов, время prefill, задержка до первого токена, пиковые аллокации PyTorch и сравнение первого токена в A/B. Для гибрида отдельно записаны первое событие от TRT, первый токен llama.cpp, время handoff и число переиспользованных токенов. Сырые замеры и логи лежат в том же каталоге.
 

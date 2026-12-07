@@ -186,7 +186,7 @@ class Suite:
         print(f"failed {where}: {type(error).__name__}: {message}", flush=True)
 
     @contextmanager
-    def trt(self, tmp, source, context, lengths, label, *, prefill_mode="chunked"):
+    def trt(self, tmp, source, context, lengths, label, *, prefill_mode="chunked", probe_planned_lengths=False):
         cfg = self.run.config
         path = tmp / "trt.json"
         out = self.run.output / f"trt-{label}"
@@ -194,6 +194,7 @@ class Suite:
                          "context": context, "control": str(tmp), "cases": [{"length": n} for n in lengths],
                          "uuid": self.uuid, "bridge": str(self.cuda.bridge), "cubin": str(self.cuda.cubin),
                          "warm_seed": cfg.warm_seed, "warm_ids": WARM_IDS, "warm_steps": cfg.warm_tokens,
+                         "probe_planned_lengths": probe_planned_lengths,
                          "trace_progress": self.s.trt_progress,
                          "kv_pool_tokens": self.s.kv_pool_tokens,
                          "kv_pool_fraction": cfg.kv_pool_fraction, **prefill_controls(prefill_mode, context)})
