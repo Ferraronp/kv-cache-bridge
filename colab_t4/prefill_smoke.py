@@ -9,12 +9,36 @@ from .config import STATE_DIR, TRT_PREFILL_MODES, Config, Run, prefill_controls
 from .experiment_assets import probe, reuse_cuda, reuse_models, reuse_trt, reuse_trt_checkpoint
 from .experiments import WARM_IDS, Settings, Suite, Vram
 from .ipc_util import read_json
+from .models import prepare_gguf, prepare_trt_checkpoint
+from .resident_assets import prepare_resident_cuda
+from .trt_runtime import prepare_trt
 from .workflow import stream_logged
 
 LENGTHS = (82, 512, 513)
 REPEATS = 2
 VARIANTS = (*TRT_PREFILL_MODES, "hybrid")
 REPORT_KEYS = {"single-pass": "single_pass", "direct-kv": "direct_kv", "chunked": "chunked_512", "hybrid": "hybrid"}
+
+
+def trt_assets(run, supplied_model, *, prepare_missing):
+    try:
+        model = reuse_trt_checkpoint(run, supplied_model)
+    except FileNotFoundError:
+        if not prepare_missing or supplied_model is not None:
+            raise
+        model = None
+    try:
+        env = reuse_trt(run)
+    except FileNotFoundError:
+        if not prepare_missing:
+            raise
+        print("Preparing missing TensorRT-LLM runtime dependencies", flush=True)
+        env = prepare_trt(run)
+    if model is None:
+        print(f"Preparing missing W8A16 checkpoint under {run.config.model_cache}", flush=True)
+        model = prepare_trt_checkpoint(run, dict(env, HF_HUB_OFFLINE="0", TRANSFORMERS_OFFLINE="0"))
+    print(f"TRT checkpoint: {model}", flush=True)
+    return model, dict(env, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
 
 
 def run_worker(run, env, model, mode):
@@ -36,7 +60,7 @@ def run_worker(run, env, model, mode):
     return read_json(output / "prefill_captures.json")
 
 
-def run_hybrid(run, env, model, gguf, mode):
+def run_hybrid(run, env, model, gguf, mode, *, prepare_missing=False):
     if run.sm != (8, 9):
         raise RuntimeError("The prepared resident CUDA adapter requires SM89")
     output = run.output / "hybrid"
@@ -44,8 +68,22 @@ def run_hybrid(run, env, model, gguf, mode):
     print(f"▶ hybrid ({mode}): checking the cached llama.cpp and IPC setup", flush=True)
     config = run.config
     hybrid_run = Run(config, output, run.sm)
-    models = reuse_models(hybrid_run, model, gguf)
-    cuda = reuse_cuda(hybrid_run, env)
+    try:
+        models = reuse_models(hybrid_run, model, gguf)
+    except FileNotFoundError:
+        if not prepare_missing or gguf is not None:
+            raise
+        print("Downloading the missing llama.cpp GGUF", flush=True)
+        gguf = prepare_gguf(hybrid_run, dict(env, HF_HUB_OFFLINE="0", TRANSFORMERS_OFFLINE="0"))
+        models = reuse_models(hybrid_run, model, gguf)
+    try:
+        cuda = reuse_cuda(hybrid_run, env)
+    except FileNotFoundError:
+        if not prepare_missing:
+            raise
+        print("Preparing the missing resident llama.cpp CUDA adapter", flush=True)
+        prepare_resident_cuda(hybrid_run, env, ("fp16",))
+        cuda = reuse_cuda(hybrid_run, env)
     uuid, support, fp8_supported = probe(hybrid_run, cuda, ("fp16",))
     if support["fp16"]["status"] != "passed":
         raise RuntimeError("The llama.cpp FP16 CUDA preflight failed. See the hybrid logs.")
@@ -111,6 +149,7 @@ def main():
                         help=f"Comma-separated subset of {','.join(VARIANTS)}, or all")
     parser.add_argument("--compare-chunked", action="store_true", help="Run the 512-token baseline too")
     parser.add_argument("--hybrid-prefill", choices=TRT_PREFILL_MODES, default="direct-kv")
+    parser.add_argument("--prepare-missing", action="store_true", help="Download or build missing benchmark assets")
     parser.add_argument("--trt-model", type=Path, help="Path to a cached text-only W8A16 checkpoint")
     parser.add_argument("--gguf", type=Path, help="Path to a cached GGUF for the hybrid variant")
     parser.add_argument("--output-root", type=Path, default=STATE_DIR / "prefill-smoke")
@@ -123,16 +162,18 @@ def main():
     run = Run.start(Config(lengths=LENGTHS, repeats=REPEATS, decode_tokens=4, warm_tokens=1,
                            trt_timeout=300, llama_timeout=180, output_root=args.output_root))
     print("Checking the cached TRT runtime and checkpoint", flush=True)
-    model = reuse_trt_checkpoint(run, args.trt_model)
-    env = reuse_trt(run)
+    model, env = trt_assets(run, args.trt_model, prepare_missing=args.prepare_missing)
 
     report = {}
     failures = {}
     for variant in variants:
         try:
-            report[REPORT_KEYS[variant]] = (run_hybrid(run, env, model, args.gguf, args.hybrid_prefill)
-                                            if variant == "hybrid" else
-                                            summarize(run_worker(run, env, model, variant)))
+            if variant == "hybrid":
+                result = run_hybrid(run, env, model, args.gguf, args.hybrid_prefill,
+                                    prepare_missing=args.prepare_missing)
+            else:
+                result = summarize(run_worker(run, env, model, variant))
+            report[REPORT_KEYS[variant]] = result
         except Exception as exc:
             failures[variant] = str(exc)
             report["errors"] = failures

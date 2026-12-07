@@ -11,7 +11,7 @@ import zipfile
 from .config import PROJECT_ROOT, TRT_VERSION, sha256 as file_sha256
 from .cuda_assets import CudaRuntime, missing_libraries
 from .ipc_util import read_json
-from .models import GGUF_FILENAME, Models, T512_MODEL_NAME, t512_checkpoint
+from .models import GGUF_FILENAME, Models, cached_t512_checkpoint
 from .resident_assets import COMMIT, TAG
 from .resident_layout import TARGET_FORMATS
 from .support.patch_ple import CPU_METHODS, MODEL_FILE, STOCK_FORWARD
@@ -50,9 +50,10 @@ print(json.dumps([d.version, archive.get('hashes', {}).get('sha256') or archive.
 
 def reuse_trt_checkpoint(run, trt=None):
     if trt is None:
-        trt = run.config.model_cache / T512_MODEL_NAME
-        if not t512_checkpoint(trt):
-            raise FileNotFoundError("Existing W8A16 checkpoint missing. Pass --trt-model with its directory.")
+        trt = cached_t512_checkpoint(run.config.model_cache)
+        if trt is None:
+            raise FileNotFoundError(f"No prepared W8A16 checkpoint in {run.config.model_cache}. "
+                                    "Pass --trt-model with its directory.")
     if not (trt / "config.json").is_file() or not (trt / "hf_quant_config.json").is_file():
         raise FileNotFoundError("Cached TRT checkpoint is incomplete")
     return trt.resolve()
@@ -90,7 +91,10 @@ def reuse_cuda(run, trt_env):
             break
     else:
         raise FileNotFoundError("Existing b13030 resident CUDA adapter missing. Complete the original setup cell first.")
-    backend, = (cache / TAG).rglob("libggml-cuda.so")
+    backends = list((cache / TAG).rglob("libggml-cuda.so"))
+    if not backends:
+        raise FileNotFoundError(f"Existing CUDA backend missing under {cache / TAG}")
+    backend, = backends
     stock = backend.parent
     cudart = sorted({str(p.parent) for p in (cache / "cuda-12.8").rglob("libcu*.so.12")})
     dirs = [str(adapter), str(stock), *cudart]

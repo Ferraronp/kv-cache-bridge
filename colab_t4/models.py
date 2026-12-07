@@ -38,13 +38,18 @@ def t512_checkpoint(model):
     return None
 
 
-def prepare_models(run, trt_env, *, hf_token=""):
+def cached_t512_checkpoint(cache):
+    candidates = [cache / T512_MODEL_NAME]
+    candidates.extend(sorted(receipt.parent for receipt in cache.glob("*/conversion_complete.json")))
+    return next((path for path in dict.fromkeys(candidates) if t512_checkpoint(path)), None)
+
+
+def prepare_trt_checkpoint(run, trt_env, *, hf_token=""):
     cfg = run.config
     py, cache = cfg.trt_python, cfg.model_cache
     env = dict(trt_env)
     if hf_token:
         env["HF_TOKEN"] = hf_token
-    download = [py, "-u", SUPPORT / "download_model.py"]
     if cfg.prepared_w8a16:
         model = Path(cfg.prepared_w8a16).expanduser()
         if not (model / "config.json").is_file() or not (model / "hf_quant_config.json").is_file():
@@ -52,12 +57,10 @@ def prepare_models(run, trt_env, *, hf_token=""):
     else:
         if not cfg.auto_export_w8a16:
             raise RuntimeError("Set prepared_w8a16 or enable auto_export_w8a16")
-        model = cache / T512_MODEL_NAME
-        if not t512_checkpoint(model):
-            # Convert outside the final path so a failed run can be retried.
-            # Keep any existing user files at the original path.
-            if model.exists():
-                raise RuntimeError(f"Incomplete T512 checkpoint at {model}. Use a different model_cache or prepared_w8a16.")
+        model = cached_t512_checkpoint(cache)
+        if model is None:
+            # A partial checkpoint from an earlier run can remain in place.
+            model = cache / T512_MODEL_NAME
             with TemporaryDirectory(prefix="t512-convert-", dir=cache) as temp:
                 staging = Path(temp) / T512_MODEL_NAME
                 run.logged("t512-checkpoint-convert", [
@@ -67,6 +70,9 @@ def prepare_models(run, trt_env, *, hf_token=""):
                 receipt = t512_checkpoint(staging)
                 if not receipt:
                     raise RuntimeError("T512 checkpoint conversion did not produce a complete checkpoint")
+                if model.exists() or model.is_symlink():
+                    suffix = Path(temp).name.removeprefix("t512-convert-")
+                    model = cache / f"{T512_MODEL_NAME}-{suffix}"
                 receipt["target"] = str(model)
                 save_json(staging / "conversion_complete.json", receipt)
                 staging.rename(model)
@@ -86,12 +92,20 @@ def prepare_models(run, trt_env, *, hf_token=""):
     converted = t512_checkpoint(model)
     if converted:
         run.json("t512_conversion.json", converted)
+    return model
 
+
+def prepare_gguf(run, trt_env, *, hf_token=""):
+    cfg = run.config
+    env = dict(trt_env)
+    if hf_token:
+        env["HF_TOKEN"] = hf_token
     if cfg.existing_gguf:
         gguf = Path(cfg.existing_gguf).expanduser()
     else:
         receipt = run.output / "gguf_download.json"
-        run.logged("download-gguf-base", [*download, "gguf", GGUF_REPO, "main", GGUF_FILENAME,
+        run.logged("download-gguf-base", [cfg.trt_python, "-u", SUPPORT / "download_model.py",
+                   "gguf", GGUF_REPO, "main", GGUF_FILENAME,
                    cfg.cache_dir / "gguf", receipt], env=env, timeout=7200)
         gguf = Path(json.loads(receipt.read_text())["file"])
     if not gguf.is_file() or gguf.stat().st_size <= 512 * 1024**2:
@@ -99,6 +113,13 @@ def prepare_models(run, trt_env, *, hf_token=""):
     with gguf.open("rb") as f:
         if f.read(4) != b"GGUF":
             raise ValueError(f"Expected GGUF weights: {gguf}")
+    return gguf
+
+
+def prepare_models(run, trt_env, *, hf_token=""):
+    model = prepare_trt_checkpoint(run, trt_env, hf_token=hf_token)
+    gguf = prepare_gguf(run, trt_env, hf_token=hf_token)
+    converted = t512_checkpoint(model)
     run.json("models.json", {"trt_model_dir": str(model), "trt_config_sha256": sha256(model / "config.json"),
                              "trt_checkpoint_source": converted["source"] if converted else "prepared_w8a16",
                              "trt_checkpoint_revision": converted["source_revision"] if converted else None,

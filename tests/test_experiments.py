@@ -12,10 +12,12 @@ from unittest.mock import patch
 from colab_t4 import experiments, prefill_smoke
 from colab_t4.bench_layout import TYPE, plan
 from colab_t4.config import Config, Run
+from colab_t4.experiment_assets import reuse_trt_checkpoint
 from colab_t4.experiment_audit import audit
 from colab_t4.experiment_transfer import ROUTES, destination_hash, transfer
 from colab_t4.experiments import LENGTHS, EXTENDED, rotate_routes
 from colab_t4.kv_layout import GLOBAL, SWA, SWA_WINDOW, position_start, row_bytes, save_json
+from colab_t4.models import T512_MODEL_FORMAT, T512_MODEL_NAME, T512_MODEL_REPO
 from colab_t4.resident_layout import SOURCE_TYPES, TARGET_FORMATS, prompt_ids
 from colab_t4.run_bench import llama_worker
 from colab_t4.workflow import stream_logged
@@ -69,6 +71,52 @@ class Memory:
 
 
 class ExperimentsTest(unittest.TestCase):
+    def test_checkpoint_lookup_uses_another_complete_conversion(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / "models"
+            incomplete = cache / T512_MODEL_NAME
+            incomplete.mkdir(parents=True)
+            complete = cache / "another-conversion"
+            complete.mkdir()
+            save_json(complete / "conversion_complete.json", {
+                "source": T512_MODEL_REPO, "format": T512_MODEL_FORMAT, "source_revision": "test-revision",
+                "status": "converted_unverified_runtime",
+            })
+            save_json(complete / "config.json", {})
+            save_json(complete / "hf_quant_config.json", {})
+            save_json(complete / "model.safetensors.index.json", {
+                "weight_map": {"model.embed_tokens_per_layer.weight": "test.safetensors"},
+            })
+            (complete / "test.safetensors").write_bytes(bytes(101))
+            run = Run(Config(model_cache=cache), root, (8, 9))
+            self.assertEqual(reuse_trt_checkpoint(run), complete)
+
+    def test_smoke_bootstraps_only_missing_trt_assets(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run = Run(Config(model_cache=root / "models"), root, (8, 9))
+            model = root / "models" / T512_MODEL_NAME
+            cached_env = {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
+            with (
+                patch.object(prefill_smoke, "reuse_trt_checkpoint", return_value=model) as locate,
+                patch.object(prefill_smoke, "reuse_trt", return_value=cached_env) as runtime,
+                patch.object(prefill_smoke, "prepare_trt", return_value={}) as install,
+                patch.object(prefill_smoke, "prepare_trt_checkpoint", return_value=model) as convert,
+            ):
+                self.assertEqual(prefill_smoke.trt_assets(run, None, prepare_missing=True), (model, cached_env))
+                install.assert_not_called()
+                convert.assert_not_called()
+                locate.side_effect = FileNotFoundError
+                self.assertEqual(prefill_smoke.trt_assets(run, None, prepare_missing=True), (model, cached_env))
+                install.assert_not_called()
+                convert.assert_called_once_with(run, {"HF_HUB_OFFLINE": "0", "TRANSFORMERS_OFFLINE": "0"})
+                runtime.side_effect = FileNotFoundError
+                self.assertEqual(prefill_smoke.trt_assets(run, None, prepare_missing=True), (model, cached_env))
+                install.assert_called_once_with(run)
+                with self.assertRaises(FileNotFoundError):
+                    prefill_smoke.trt_assets(run, model, prepare_missing=True)
+
     def test_short_prefill_runs_only_the_selected_worker(self):
         with TemporaryDirectory() as tmp:
             output = Path(tmp)
