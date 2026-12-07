@@ -27,6 +27,24 @@ def prompt_ids(n, variant=0):
 
 @contextmanager
 def open_receive_plan(dev, path, n, pair):
+    with open_receive_plans(dev, [(path, n)], pair) as plans:
+        yield plans[0]
+
+
+@contextmanager
+def open_receive_plans(dev, requests, pair):
+    mapped, capacities, spans = {}, {}, {}
+    with ExitStack() as opened:
+        plans = [_read_receive_plan(dev, path, n, pair, opened, mapped, capacities, spans)
+                 for path, n in requests]
+        for ranges in spans.values():
+            ranges.sort()
+            if any(previous[1] > current[0] for previous, current in zip(ranges, ranges[1:])):
+                raise ValueError("llama.cpp exported overlapping destination KV rows")
+        yield plans
+
+
+def _read_receive_plan(dev, path, n, pair, opened, mapped, capacities, spans):
     payload = path.read_bytes()
     if payload[:4] != b"KVD1" or (len(payload) - 4) % RANGE.size:
         raise ValueError("Invalid llama.cpp receive descriptors")
@@ -34,39 +52,34 @@ def open_receive_plan(dev, path, n, pair):
     layouts = [(layer, kind) for group in (GLOBAL, SWA) for kind in range(2) for layer in group]
     ranges = list(RANGE.iter_unpack(payload[4:]))
     index = used = logical = 0
-    mapped, capacities, by_layer, spans = {}, {}, {}, {}
-    with ExitStack() as opened:
-        for offset, size, device_offset, capacity, handle in ranges:
-            if (offset != logical or not 0 < size <= total - logical or index >= len(placements)
-                    or not 0 < capacity or device_offset + size > capacity):
-                raise ValueError("Receive descriptor exceeds its CUDA allocation or is out of order")
-            if handle not in mapped:
-                mapped[handle] = opened.enter_context(dev.open_handle(handle, dev.uuid))
-                capacities[handle] = capacity
-            if capacities[handle] != capacity:
-                raise ValueError("Conflicting sizes for one CUDA allocation")
-            spans.setdefault(handle, []).append((device_offset, device_offset + size))
-            layer, kind = layouts[index]
-            placement = placements[index]
-            first = position_start(layer, n)
-            width = placement.target_bytes // (n - first)
-            if size % width or used + size > placement.target_bytes:
-                raise ValueError("Receive descriptor must cover complete KV rows in one section")
-            by_layer.setdefault((layer, kind), []).append((
-                first + used // width, size // width, mapped[handle] + device_offset, width, placement.dtype,
-            ))
-            used += size
-            logical += size
-            if used == placement.target_bytes:
-                index += 1
-                used = 0
-        if logical != total or index != len(placements):
-            raise ValueError("Incomplete llama.cpp receive slots")
-        for ranges in spans.values():
-            ranges.sort()
-            if any(previous[1] > current[0] for previous, current in zip(ranges, ranges[1:])):
-                raise ValueError("llama.cpp exported overlapping destination KV rows")
-        yield by_layer
+    by_layer = {}
+    for offset, size, device_offset, capacity, handle in ranges:
+        if (offset != logical or not 0 < size <= total - logical or index >= len(placements)
+                or not 0 < capacity or device_offset + size > capacity):
+            raise ValueError("Receive descriptor exceeds its CUDA allocation or is out of order")
+        if handle not in mapped:
+            mapped[handle] = opened.enter_context(dev.open_handle(handle, dev.uuid))
+            capacities[handle] = capacity
+        if capacities[handle] != capacity:
+            raise ValueError("Conflicting sizes for one CUDA allocation")
+        spans.setdefault(handle, []).append((device_offset, device_offset + size))
+        layer, kind = layouts[index]
+        placement = placements[index]
+        first = position_start(layer, n)
+        width = placement.target_bytes // (n - first)
+        if size % width or used + size > placement.target_bytes:
+            raise ValueError("Receive descriptor must cover complete KV rows in one section")
+        by_layer.setdefault((layer, kind), []).append((
+            first + used // width, size // width, mapped[handle] + device_offset, width, placement.dtype,
+        ))
+        used += size
+        logical += size
+        if used == placement.target_bytes:
+            index += 1
+            used = 0
+    if logical != total or index != len(placements):
+        raise ValueError("Incomplete llama.cpp receive slots")
+    return by_layer
 
 
 def plan_page_writes(destinations, live_pages, n):

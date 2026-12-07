@@ -41,7 +41,7 @@ constexpr uint32_t max_prompt = 4096;
 constexpr uint32_t swa_window = 512;
 constexpr uint32_t kv_sections = 48;
 constexpr uint32_t max_slot_bytes = 16384 * max_prompt + 40960 * swa_window;
-constexpr uint32_t max_metadata_bytes = 2 * 24 + 12 * (max_prompt + swa_window) + 12 * kv_sections;
+constexpr uint32_t max_metadata_bytes = 2 * (24 + 7 * sizeof(uint32_t)) + 12 * (max_prompt + swa_window) + 12 * kv_sections;
 
 struct Placement {
     uint32_t source_offset;
@@ -438,6 +438,7 @@ void decode_request(llama_context * ctx, const llama_vocab * vocab, const Mappin
 
 #ifdef KV_EXPERIMENTS
 #include "llama_experiments.inc"
+#include "llama_batch.inc"
 #endif
 
 int main(int argc, char ** argv) try {
@@ -455,13 +456,21 @@ int main(int argc, char ** argv) try {
         std::cout << "FLASH_OK\n";
         return 0;
     }
-    require(argc == 13, "Usage: kv_llama MODEL CONTROL_DIR IPC_A UUID CTX K V STEPS WARM_STEPS SEED ARENA_BYTES CUBIN");
+    require(argc == 13
+#ifdef KV_EXPERIMENTS
+            || argc == 14
+#endif
+            , "Usage: kv_llama MODEL CONTROL_DIR IPC_A UUID CTX K V STEPS WARM_STEPS SEED ARENA_BYTES CUBIN [BATCH]");
     const Path dir(argv[2]);
     const int context = std::stoi(argv[5]);
     const int steps = std::stoi(argv[8]);
     const int warm_steps = std::stoi(argv[9]);
     const uint32_t seed = std::stoul(argv[10]);
     const size_t arena_bytes = std::stoull(argv[11]);
+    const bool batch_mode = argc == 14;
+    const int max_batch = batch_mode ? std::stoi(argv[13]) : 1;
+    require(max_batch > 0 && max_batch <= 8 && (!batch_mode || (std::strcmp(argv[3], "-") == 0 && steps >= 2)),
+            "Invalid resident batch configuration");
     require(steps > 0 && steps <= 128 && warm_steps > 0, "Invalid generation length");
     cuda_check(kv_init());
     std::array<char, 33> identity{};
@@ -481,10 +490,11 @@ int main(int argc, char ** argv) try {
     const auto * vocab = llama_model_get_vocab(model.get());
 
     auto cp = llama_context_default_params();
-    cp.n_ctx = context;
-    cp.n_batch = context;
+    cp.n_ctx = context * max_batch;
+    cp.n_batch = batch_mode ? 512 * max_batch : context;
     cp.n_ubatch = 128;
-    cp.n_seq_max = 1;
+    cp.n_seq_max = max_batch;
+    if (batch_mode) cp.kv_unified = false;
     cp.type_k = cache_type(argv[6]);
     cp.type_v = cache_type(argv[7]);
     cp.swa_full = true;
@@ -493,11 +503,15 @@ int main(int argc, char ** argv) try {
     auto ctx = std::unique_ptr<llama_context, decltype(&llama_free)>(
         llama_init_from_model(model.get(), cp), llama_free);
     require(ctx != nullptr, "Could not initialize llama.cpp context");
+    if (batch_mode) require(llama_n_ctx_seq(ctx.get()) >= static_cast<uint32_t>(context), "Batch context too small");
     llama_synchronize(ctx.get());
     std::unique_ptr<Mapping> mapping;
 #ifdef KV_RESIDENT
     const bool resident = std::strcmp(argv[3], "-") == 0;
     std::unique_ptr<Input> pending;
+#ifdef KV_EXPERIMENTS
+    BatchInputs batch_pending;
+#endif
 #else
     const bool resident = false;
 #endif
@@ -517,6 +531,9 @@ int main(int argc, char ** argv) try {
         } else if (cmd == "CLEAR") {
 #ifdef KV_RESIDENT
             pending.reset();
+#ifdef KV_EXPERIMENTS
+            batch_pending.clear();
+#endif
 #endif
             const auto start = Clock::now();
             llama_synchronize(ctx.get());
@@ -539,6 +556,26 @@ int main(int argc, char ** argv) try {
             require(plan.file.good(), "Could not write receive metadata");
             std::cout << "PLANNED " << ms(begin) << std::endl;
 #ifdef KV_EXPERIMENTS
+        } else if (cmd == "BATCH_PLAN") {
+            require(batch_mode && batch_pending.empty() && !pending, "Batch receive slots already prepared");
+            batch_pending = batch_inputs(dir, max_batch, context, steps);
+            const double elapsed = plan_batch(ctx.get(), dir, batch_pending);
+            std::cout << "BATCH_PLANNED " << elapsed << std::endl;
+        } else if (cmd == "BATCH_NATIVE" || cmd == "BATCH_DECODE") {
+            require(batch_mode && !pending, "Batch runner configuration was not selected");
+            const bool hybrid = cmd == "BATCH_DECODE";
+            auto ready = batch_inputs(dir, max_batch, context, steps);
+            require(hybrid ? batch_pending.size() == ready.size() : batch_pending.empty(),
+                    "Batch plan and decode sizes differ");
+            if (hybrid) {
+                for (size_t i = 0; i < ready.size(); ++i) {
+                    require(ready[i].prompt == batch_pending[i].prompt &&
+                            ready[i].metadata == batch_pending[i].metadata &&
+                            ready[i].target_bytes == batch_pending[i].target_bytes, "Batch receive slot changed");
+                }
+            }
+            batch_pending.clear();
+            run_batch(ctx.get(), vocab, dir, ready, steps, hybrid);
         } else if (cmd == "NATIVE" || cmd == "NATIVE_KV" || cmd == "NATIVE_DIAG") {
             require(resident && !pending, "Native request requires an empty sequence");
             native_request(ctx.get(), vocab, dir, context, steps, cmd);

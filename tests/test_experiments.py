@@ -3,13 +3,15 @@ from contextlib import contextmanager
 import json
 from pathlib import Path
 import sqlite3
+import struct
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from colab_t4 import experiments, prefill_smoke, trt_runtime
+from colab_t4 import batch_bench, experiments, prefill_smoke, trt_runtime
+from colab_t4.batch_layout import BatchTracker, batch_prompts
 from colab_t4.bench_layout import TYPE, plan
 from colab_t4.config import Config, Run
 from colab_t4.experiment_assets import reuse_trt_checkpoint
@@ -19,7 +21,7 @@ from colab_t4.experiments import LENGTHS, EXTENDED, rotate_routes
 from colab_t4.kv_layout import GLOBAL, SWA, SWA_WINDOW, position_start, row_bytes, save_json
 from colab_t4.models import T512_MODEL_FORMAT, T512_MODEL_NAME, T512_MODEL_REPO
 from colab_t4.support.patch_ple import use_gpu_ple
-from colab_t4.resident_layout import SOURCE_TYPES, TARGET_FORMATS, prompt_ids
+from colab_t4.resident_layout import RANGE, SOURCE_TYPES, TARGET_FORMATS, open_receive_plans, prompt_ids
 from colab_t4.run_bench import llama_worker
 from colab_t4.workflow import stream_logged
 
@@ -72,6 +74,115 @@ class Memory:
 
 
 class ExperimentsTest(unittest.TestCase):
+    def test_batch_tracker_matches_interleaving_with_reordered_request_ids(self):
+        prompts = batch_prompts((82, 112))
+        tracker = BatchTracker(prompts)
+        done = tracker.observe_context([19, 3], [64, 64], prompts[1][:64] + prompts[0][:64],
+                                       list(range(64)) * 2, 4.0, 5.0)
+        self.assertEqual(done, [])
+        done = tracker.observe_context([3, 19], [18, 48], prompts[0][64:] + prompts[1][64:],
+                                       list(range(64, 82)) + list(range(64, 112)), 3.0, 9.0)
+        self.assertEqual(done, [(0, 3), (1, 19)])
+        self.assertEqual(tracker.report()["max_context_batch"], 2)
+        self.assertEqual(tracker.report()["prefill_cuda_ms"], 7.0)
+        self.assertEqual(len({tuple(ids[:64]) for ids in batch_prompts((82,) * 8, 8)}), 8)
+
+    def test_batch_control_carries_all_llama_stream_headers(self):
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            lengths = (82, 519, 1024, 4096)
+            batch_bench.configure_case(directory, lengths, 0, 8)
+            for slot, n in enumerate(lengths):
+                data = (directory / f"slot-{slot}" / "request.bin").read_bytes()
+                header = struct.Struct("<4s8IQ")
+                n_meta = header.unpack_from(data)[3]
+                offset = header.size + 4 * n
+                metadata = data[offset:offset + n_meta]
+                single, _, _ = plan(n, TARGET_FORMATS["fp16"])
+                global_section = 24 + n * 12 + len(GLOBAL) * 2 * 12
+                first = struct.pack("<I", 4) + single[4:global_section] + bytes(12)
+                second = struct.pack("<I", 4) + single[global_section + 4:] + bytes(12)
+                self.assertEqual(metadata, first + second)
+
+    def test_batch_ipc_maps_shared_handle_once_and_rejects_overlapping_slots(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = [root / name for name in ("a", "b")]
+            pair = TARGET_FORMATS["fp16"]
+            _, _, payload = plan(82, pair)
+            handle = bytes(64)
+            # Real descriptors are confined to individual layer/K/V sections.
+            def write_slot(path, base):
+                _, placements, _ = plan(82, pair)
+                spans = []
+                logical = 0
+                for placement in placements:
+                    size = placement.target_bytes
+                    spans.append(RANGE.pack(logical, size, base + logical, 2 * payload, handle))
+                    logical += size
+                path.write_bytes(b"KVD1" + b"".join(spans))
+
+            opened = []
+            closed = []
+
+            @contextmanager
+            def map_handle(raw, uuid):
+                opened.append(raw)
+                try:
+                    yield 1 << 30
+                finally:
+                    closed.append(raw)
+
+            device = SimpleNamespace(uuid="gpu", open_handle=map_handle)
+            requests = [(path, 82) for path in paths]
+            write_slot(paths[0], 0)
+            write_slot(paths[1], payload)
+            with open_receive_plans(device, requests, pair) as plans:
+                self.assertEqual([len(item) for item in plans], [48, 48])
+                self.assertEqual(opened, [handle])
+            self.assertEqual(closed, [handle])
+            write_slot(paths[1], 0)
+            with self.assertRaisesRegex(ValueError, "overlapping destination KV"):
+                with open_receive_plans(device, requests, pair):
+                    pass
+            self.assertEqual(closed, [handle, handle])
+
+    def test_batch_hybrid_writes_distinct_seeds_and_checks_reuse(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lengths = (82, 513)
+            payload = sum(plan(n, TARGET_FORMATS["fp16"])[2] for n in lengths)
+            batch_bench.configure_case(root, lengths, 0, 2)
+            identical_prompts = [path.read_bytes()[12:] for path in sorted(root.glob("slot-*/request.bin"))]
+
+            def trt(expected, cmd):
+                self.assertEqual((expected, cmd), ("BATCH_DONE", "BATCH_PREFILL"))
+                save_json(root / "trt_batch.json", {
+                    "output_tokens": [[15], [25]], "prefill_ms": 5, "prefill_cuda_ms": 4,
+                    "max_context_batch": 2, "prefill_forwards": [], "first_tokens_ms": [4, 5],
+                    "context_ready_ms": [3, 4], "ipc_map_ms": 1,
+                    "transfers": [{"payload_bytes": payload, "handoff_ms": 1, "cuda_event_ms": .5}],
+                })
+
+            def llama(expected, cmd):
+                if cmd == "CLEAR":
+                    return []
+                if cmd == "BATCH_PLAN":
+                    return ["1"]
+                self.assertEqual((expected, cmd), ("BATCH_DONE", "BATCH_DECODE"))
+                data = [path.read_bytes() for path in sorted(root.glob("slot-*/request.bin"))]
+                self.assertEqual([struct.unpack_from("<I", item, 8)[0] for item in data], [15, 25])
+                self.assertEqual([item[12:] for item in data], identical_prompts)
+                save_json(root / "llama_batch.json", {
+                    "output_tokens": [[15, 16], [25, 26]], "prompt_tokens_reused": sum(lengths),
+                    "prompt_tokens_recomputed": 0, "transfer_payload_bytes": payload, "first_tokens_ms": [1, 1],
+                })
+
+            row = batch_bench.timed_pipeline("hybrid", trt, llama, root, lengths, 2,
+                                             SimpleNamespace(peak=lambda *_: {}))
+            self.assertEqual(row["handoff_ms"], 3)
+            self.assertEqual(row["prompt_tokens_reused"], sum(lengths))
+
     def test_swa_ab_warms_matching_single_pass_workers_and_keeps_the_baseline(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

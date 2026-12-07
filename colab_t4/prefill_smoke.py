@@ -72,6 +72,26 @@ def run_worker(run, env, model, mode, *, ple_device=None, use_flashinfer_swa=Fal
     return read_json(output / "prefill_captures.json")
 
 
+def hybrid_assets(run, env, model, gguf, *, prepare_missing):
+    try:
+        models = reuse_models(run, model, gguf)
+    except FileNotFoundError:
+        if not prepare_missing or gguf is not None:
+            raise
+        print("Downloading the missing llama.cpp GGUF", flush=True)
+        gguf = prepare_gguf(run, dict(env, HF_HUB_OFFLINE="0", TRANSFORMERS_OFFLINE="0"))
+        models = reuse_models(run, model, gguf)
+    try:
+        cuda = reuse_cuda(run, env)
+    except FileNotFoundError:
+        if not prepare_missing:
+            raise
+        print("Preparing the missing resident llama.cpp CUDA adapter", flush=True)
+        prepare_resident_cuda(run, env, ("fp16",))
+        cuda = reuse_cuda(run, env)
+    return models, cuda
+
+
 def run_hybrid(run, env, model, gguf, mode, *, prepare_missing=False):
     if run.sm != (8, 9):
         raise RuntimeError("The prepared resident CUDA adapter requires SM89")
@@ -80,22 +100,7 @@ def run_hybrid(run, env, model, gguf, mode, *, prepare_missing=False):
     print(f"▶ hybrid ({mode}): checking the cached llama.cpp and IPC setup", flush=True)
     config = run.config
     hybrid_run = Run(config, output, run.sm)
-    try:
-        models = reuse_models(hybrid_run, model, gguf)
-    except FileNotFoundError:
-        if not prepare_missing or gguf is not None:
-            raise
-        print("Downloading the missing llama.cpp GGUF", flush=True)
-        gguf = prepare_gguf(hybrid_run, dict(env, HF_HUB_OFFLINE="0", TRANSFORMERS_OFFLINE="0"))
-        models = reuse_models(hybrid_run, model, gguf)
-    try:
-        cuda = reuse_cuda(hybrid_run, env)
-    except FileNotFoundError:
-        if not prepare_missing:
-            raise
-        print("Preparing the missing resident llama.cpp CUDA adapter", flush=True)
-        prepare_resident_cuda(hybrid_run, env, ("fp16",))
-        cuda = reuse_cuda(hybrid_run, env)
+    models, cuda = hybrid_assets(hybrid_run, env, model, gguf, prepare_missing=prepare_missing)
     uuid, support, fp8_supported = probe(hybrid_run, cuda, ("fp16",))
     if support["fp16"]["status"] != "passed":
         raise RuntimeError("The llama.cpp FP16 CUDA preflight failed. See the hybrid logs.")

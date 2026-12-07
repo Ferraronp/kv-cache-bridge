@@ -9,7 +9,8 @@ import sys
 import time
 import traceback
 
-from .config import SUPPORTED_SMS, T512_ATTENTION, T512_CONTEXT, prefill_controls
+from .batch_layout import BATCH_SIZES, BatchTracker, batch_prompts
+from .config import SUPPORTED_SMS, T512_ATTENTION, T512_CHUNK_TOKENS, T512_CONTEXT, prefill_controls
 from .kv_layout import GLOBAL, KINDS, SWA_WINDOW, export_layout, page_spans, position_start, row_bytes, save_json
 from .prefill_profile import profile_forward, summarize_profile
 from .support.patch_ple import TAG as PLE_TAG, use_gpu_ple
@@ -20,6 +21,8 @@ model_dir = sys.argv[2]
 cfg = json.loads(Path(sys.argv[3]).read_text())
 resident = cfg.get("resident", False)
 experiment = cfg.get("experiment", False)
+batch_mode = "batch_size" in cfg
+batch_size = cfg.get("batch_size", 1)
 prefill_only = cfg.get("prefill_only", False)
 ple_device = cfg.get("ple_device", "cpu")
 profile_prefill = cfg.get("profile_prefill", False)
@@ -45,6 +48,8 @@ status = {
     "cache_prefill_masks": True, "skip_multitoken_finite_check": True,
     "single_token_attention": "Math SDPA", "rmsnorm": "fused Triton FP16", "gelu": "PyTorch tanh",
 }
+if batch_mode:
+    status["max_batch_size"] = batch_size
 if use_flashinfer_swa:
     status["attention_implementation"] += " with FlashInfer FA2 for local prefill"
 
@@ -98,7 +103,7 @@ try:
     import torch
     from transformers import AutoTokenizer
     from tensorrt_llm import LLM, SamplingParams
-    from tensorrt_llm.llmapi import KvCacheConfig
+    from tensorrt_llm.llmapi import KvCacheConfig, SchedulerConfig
     from tensorrt_llm._torch.pyexecutor.kv_cache_manager_v2 import KVCacheManagerV2
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm._torch.models import modeling_gemma4 as gm
@@ -106,10 +111,13 @@ try:
 
     from . import v2_sdpa_bridge as bridge
     from .t512_rmsnorm import FusedRMSNorm
-    from .resident_layout import SOURCE_TYPES, open_receive_plan, plan_page_writes, prompt_ids
+    from .resident_layout import SOURCE_TYPES, TARGET_FORMATS, open_receive_plan, open_receive_plans, plan_page_writes, prompt_ids
     from .experiment_transfer import destination_hash, transfer
 
-    if prefill_budget != controls["prefill_chunk_tokens"] or any(
+    if batch_mode and not (resident and experiment and chunked_prefill and source_format == "fp16"
+                           and batch_size in BATCH_SIZES):
+        raise ValueError("Batch mode requires the resident chunked FP16 experiment")
+    if prefill_budget != controls["prefill_chunk_tokens"] * batch_size or any(
         case["length"] + 1 > context for case in cfg["cases"]
     ):
         raise RuntimeError("The TRT request plan does not fit the T512 context or chunk budget")
@@ -167,12 +175,13 @@ try:
     status["stage"] = "kernel_probes"
     write("run_status.json", status)
     prompt_lengths = None
-    if prefill_only or cfg.get("probe_planned_lengths") or context < T512_CONTEXT:
+    if batch_mode or prefill_only or cfg.get("probe_planned_lengths") or context < T512_CONTEXT:
         prompt_lengths = {case["length"] for case in cfg["cases"]}
         if cfg.get("warm_ids"):
             prompt_lengths.add(len(cfg["warm_ids"]))
         prompt_lengths = sorted(prompt_lengths)
-    bridge.probe_efficient(text_config, prefill_budget, lambda result: write("efficient_probe.json", result),
+    probe_budget = T512_CHUNK_TOKENS if batch_mode else prefill_budget
+    bridge.probe_efficient(text_config, probe_budget, lambda result: write("efficient_probe.json", result),
                            prompt_lengths=prompt_lengths, use_flashinfer_swa=use_flashinfer_swa)
     norm.probe(lambda result: write("rmsnorm_probe.json", result))
     norm.install()
@@ -186,9 +195,13 @@ try:
           model_dir, flush=True)
     t0 = time.perf_counter()
     source_dtype = torch.float8_e4m3fn if source_format == "fp8" else torch.float16
+    scheduler = {
+        "scheduler_config": SchedulerConfig(context_chunking_policy="EQUAL_PROGRESS"),
+        "batch_wait_timeout_ms": 25 if batch_size > 1 else 0,
+    } if batch_mode else {}
     llm = LLM(
         model=model_dir, backend="pytorch", dtype="float16", tensor_parallel_size=1,
-        max_batch_size=1, max_seq_len=context, max_num_tokens=prefill_budget,
+        max_batch_size=batch_size, max_seq_len=context, max_num_tokens=prefill_budget,
         enable_chunked_prefill=chunked_prefill,
         kv_cache_config=KvCacheConfig(
             use_kv_cache_manager_v2=True, enable_block_reuse=False, host_cache_size=0,
@@ -201,6 +214,7 @@ try:
         attn_backend="VANILLA", cuda_graph_config=None, torch_compile_config=None,
         disable_overlap_scheduler=True, sampler_type="TorchSampler", trust_remote_code=False,
         return_perf_metrics=True,
+        **scheduler,
     )
     status.update(load_s=round(time.perf_counter() - t0, 3), stage="loaded")
     write("run_status.json", status)
@@ -263,14 +277,20 @@ try:
         status["layer_to_source"] = sources
         return sources
 
-    def capture_pages(meta, destination, n, range_name, case):
+    def capture_pages(meta, destination, n, range_name, case, *, request_id=None, batch_copies=None):
         offsets, fp16_bytes = export_layout(n)
         elem_size = 1 if source_format == "fp8" else 2
         payload_bytes = fp16_bytes // 2 * elem_size
         manager = getattr(meta, "kv_cache_manager", None)
         reqs = getattr(meta, "request_ids", None)
-        if not isinstance(manager, KVCacheManagerV2) or reqs is None or len(reqs) != 1:
-            raise RuntimeError("Expected one active KVCacheManagerV2 request")
+        if not isinstance(manager, KVCacheManagerV2) or reqs is None:
+            raise RuntimeError("Expected active KVCacheManagerV2 requests")
+        if request_id is None:
+            if len(reqs) != 1:
+                raise RuntimeError("Expected one active KVCacheManagerV2 request")
+            request_id = reqs[0]
+        elif request_id not in reqs:
+            raise RuntimeError("The requested KV pages are no longer live")
         page_size = int(manager.tokens_per_block)
         sections = []
         pages = {}
@@ -282,7 +302,7 @@ try:
                     or tuple(buf.shape[1:]) != expected):
                 raise RuntimeError(f"Layer {layer}: expected CUDA {source_dtype} NHD pages with shape [*, {expected}]")
             start = position_start(layer, n)
-            page_ids = manager.get_batch_cache_indices([reqs[0]], layer_idx=layer)[0]
+            page_ids = manager.get_batch_cache_indices([request_id], layer_idx=layer)[0]
             spans = page_spans(page_ids, start, n, page_size, buf.shape[0], layer)
             for page, page_start, first_pos, count in spans:
                 for kind_index, kind in enumerate(KINDS):
@@ -298,6 +318,12 @@ try:
             entries.append({"layer": layer, "attention_type": layers[layer],
                             "positions_start": start, "positions_count": n - start,
                             "page_ids": [pid for pid, _, _, _ in spans], "physical_view_shape": list(buf.shape)})
+        if batch_copies is not None:
+            commands = plan_page_writes(destination, pages, n)
+            if any(dtype != SOURCE_TYPES["fp16"] or count * 2 != size for _, _, count, size, dtype in commands):
+                raise RuntimeError("Expected direct FP16 copies for batch transfer")
+            batch_copies.extend((dst, src, size) for dst, src, _, size, _ in commands)
+            return
         if experiment:
             timings = {}
             for route in case["routes"]:
@@ -316,7 +342,7 @@ try:
                 timings[route] = timing
             if case.get("verify_pages"):
                 for layer, entry in enumerate(entries):
-                    ids = manager.get_batch_cache_indices([reqs[0]], layer_idx=layer)[0]
+                    ids = manager.get_batch_cache_indices([request_id], layer_idx=layer)[0]
                     spans = page_spans(ids, position_start(layer, n), n, page_size,
                                        entry["physical_view_shape"][0], layer)
                     if [pid for pid, *_ in spans] != entry["page_ids"]:
@@ -350,6 +376,89 @@ try:
 
 
     active = None
+    active_batch = None
+
+    def timed_batch_forward(self, *args, **kwargs):
+        if active_batch is None:
+            return original_forward(self, *args, **kwargs)
+        tracker, destinations, transfers, decode_events, before = active_batch
+        meta = kwargs.get("attn_metadata", args[0] if args else None)
+        tracker.max_decode_batch = max(tracker.max_decode_batch, meta.num_generations)
+        contexts = int(meta.num_contexts)
+        if not contexts:
+            start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            start.record()
+            logits = original_forward(self, *args, **kwargs)
+            end.record()
+            decode_events.append((start, end, int(meta.num_generations)))
+            return logits
+        if not shared_sources:
+            shared_sources.update(check_model_layout(self.model))
+        ids = kwargs.get("input_ids", args[1] if len(args) > 1 else None)
+        positions = kwargs.get("position_ids", args[2] if len(args) > 2 else None)
+        lengths = [int(n) for n in meta.seq_lens[:contexts]]
+        token_count = sum(lengths)
+        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        if not tracker.forwards:
+            tracker.first_context_ms = (time.perf_counter() - before) * 1000
+        start.record()
+        logits = original_forward(self, *args, **kwargs)
+        end.record()
+        end.synchronize()
+        ready_ms = (time.perf_counter() - before) * 1000
+        completed = tracker.observe_context(
+            list(meta.request_ids[:contexts]), lengths, ids.flatten()[:token_count].tolist(),
+            positions.flatten()[:token_count].tolist(), start.elapsed_time(end), ready_ms)
+        if destinations is not None and completed:
+            begin_transfer = time.perf_counter()
+            copies = []
+            for slot, request_id in completed:
+                capture_pages(meta, destinations[slot], len(tracker.prompts[slot]), "", None,
+                              request_id=request_id, batch_copies=copies)
+            stats = {"slots": [slot for slot, _ in completed],
+                     "payload_bytes": sum(size for _, _, size in copies), "d2d_copies": len(copies)}
+            with dev.phase("kv_batch_handoff", stats) as copy:
+                for dst, src, size in copies:
+                    copy(dst, src, size)
+            stats["handoff_ms"] = (time.perf_counter() - begin_transfer) * 1000
+            transfers.append(stats)
+        return logits
+
+    def run_batch(case, destinations=None):
+        global active_batch
+        prompts = batch_prompts(case["lengths"], case["variant"])
+        steps = 1 if destinations is not None else case["steps"]
+        if not 1 <= len(prompts) <= batch_size or max(map(len, prompts)) + steps > context:
+            raise ValueError("TRT batch exceeds the configured limits")
+        tracker, transfers = BatchTracker(prompts), []
+        decode_events = []
+        before = time.perf_counter()
+        active_batch = (tracker, destinations, transfers, decode_events, before)
+        try:
+            output = llm.generate(prompts, SamplingParams(max_tokens=steps, temperature=0, ignore_eos=True,
+                                                          detokenize=False), use_tqdm=False)
+        finally:
+            active_batch = None
+        elapsed_ms = (time.perf_counter() - before) * 1000
+        tokens, first_times = [], []
+        for expected, item in zip(prompts, output, strict=True):
+            sample = item.outputs[0]
+            if list(item.prompt_token_ids) != expected or len(sample.token_ids) != steps:
+                raise RuntimeError("TRT batch returned unexpected prompt IDs or output length")
+            tokens.append(list(sample.token_ids))
+            metrics = getattr(sample, "request_perf_metrics", None)
+            timings = getattr(metrics, "timing_metrics", None)
+            ttft = (timings.first_token_time - timings.arrival_time).total_seconds() * 1000 if timings else None
+            first_times.append(ttft if ttft and ttft > 0 else None)
+        report = tracker.report()
+        for _, end, _ in decode_events:
+            end.synchronize()
+        if destinations is not None and sorted(slot for item in transfers for slot in item["slots"]) != list(range(len(prompts))):
+            raise RuntimeError("Not all TRT batch slots were transferred once")
+        return {**report, "engine_total_ms": elapsed_ms, "output_tokens": tokens, "first_tokens_ms": first_times,
+                "decode_only_cuda_ms": sum(start.elapsed_time(end) for start, end, _ in decode_events),
+                "decode_only_tokens": sum(count for _, _, count in decode_events),
+                "transfers": transfers}
 
     def timed_forward(self, *args, **kwargs):
         case, ids, destination, record = active
@@ -467,7 +576,7 @@ try:
         return record
 
     admission_hooks = watch_kv_admission(KVCacheManagerV2, lambda: active) if cfg.get("trace_progress") else {}
-    gm.Gemma4ForCausalLM.forward = timed_forward
+    gm.Gemma4ForCausalLM.forward = timed_batch_forward if batch_mode else timed_forward
     try:
         if prefill_only:
             lengths = sorted({case["length"] for case in cfg["cases"]})
@@ -503,13 +612,33 @@ try:
                         break
                     write("prefill_profile.json", profiles)
         elif resident:
-            dev.call("load_quant", os.fsencode(cfg["cubin"]))
+            if not batch_mode:
+                dev.call("load_quant", os.fsencode(cfg["cubin"]))
             control = Path(cfg["control"])
             print("READY", flush=True, file=protocol)
             for line in sys.stdin:
                 command = line.strip()
                 if command == "QUIT":
                     break
+                if batch_mode:
+                    if command not in ("BATCH_NATIVE", "BATCH_PREFILL"):
+                        raise ValueError(f"Unknown resident batch command: {command}")
+                    case = json.loads((control / "batch_case.json").read_text())
+                    if command == "BATCH_PREFILL":
+                        paths = [(control / f"slot-{slot}" / "receive.bin", n)
+                                 for slot, n in enumerate(case["lengths"])]
+                        start = time.perf_counter()
+                        with open_receive_plans(dev, paths, TARGET_FORMATS["fp16"]) as destinations:
+                            opened = (time.perf_counter() - start) * 1000
+                            report = run_batch(case, destinations)
+                            closing = time.perf_counter()
+                        report["ipc_map_ms"] = opened + (time.perf_counter() - closing) * 1000
+                    else:
+                        report = run_batch(case)
+                    write_path = control / "trt_batch.json"
+                    save_json(write_path, report)
+                    print("BATCH_DONE", flush=True, file=protocol)
+                    continue
                 if command not in (("PREFILL", "NATIVE") if experiment else ("PREFILL",)):
                     raise ValueError(f"Unknown resident TRT command: {command}")
                 case = json.loads((control / "live_case.json").read_text())

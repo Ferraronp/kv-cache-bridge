@@ -10,9 +10,12 @@ import signal
 import subprocess as sp
 import sys
 
-VARIANTS = "all"  # @param ["single-pass", "direct-kv", "chunked", "hybrid", "all", "ple-ab", "swa-ab"]
+VARIANTS = "all"  # @param ["single-pass", "direct-kv", "chunked", "hybrid", "all", "ple-ab", "swa-ab", "batch-ab"]
 LENGTH_SET = "short"  # @param ["short", "1k-4k", "both"]
 HYBRID_PREFILL = "direct-kv"  # @param ["single-pass", "direct-kv", "chunked"]
+BATCH_SIZES = "1,2,4,8"  # @param {type:"string"}
+BATCH_REPEATS = 2  # @param {type:"integer"}
+BATCH_DECODE_TOKENS = 8  # @param {type:"integer"}
 PREPARE_MISSING = True  # @param {type:"boolean"}
 TRT_MODEL = ""  # @param {type:"string"}
 
@@ -46,8 +49,12 @@ checkout = Path(f"/content/kv-prefill-{rev}")
 if not checkout.exists():
     run_live(["git", "-C", str(base), "worktree", "add", "--detach", str(checkout), rev])
 print(f"Running {VARIANTS} on {LENGTH_SET} ({rev[:8]})", flush=True)
-args = [sys.executable, "-u", "-m", "colab_t4.prefill_smoke", "--variants", VARIANTS,
-        "--length-set", LENGTH_SET, "--hybrid-prefill", HYBRID_PREFILL]
+if VARIANTS == "batch-ab":
+    args = [sys.executable, "-u", "-m", "colab_t4.batch_bench", "--batch-sizes", BATCH_SIZES,
+            "--repeats", str(BATCH_REPEATS), "--tokens", str(BATCH_DECODE_TOKENS)]
+else:
+    args = [sys.executable, "-u", "-m", "colab_t4.prefill_smoke", "--variants", VARIANTS,
+            "--length-set", LENGTH_SET, "--hybrid-prefill", HYBRID_PREFILL]
 if PREPARE_MISSING:
     args.append("--prepare-missing")
 if TRT_MODEL:
@@ -64,6 +71,7 @@ run_live(args, cwd=checkout)
 | `all` | Четыре режима последовательно. В гибриде используется выбранный `HYBRID_PREFILL`. |
 | `ple-ab` | CPU PLE и GPU PLE последовательно, по пять замеров на 82 и 4096 токенах. Только TRT, чанки по 512, отдельный профиль после замеров. |
 | `swa-ab` | Single-pass SDPA против single-pass с FlashInfer FA2 в локальных слоях, по три замера на 82, 1024 и 4096 токенах. |
+| `batch-ab` | Нативный TRT, нативный llama.cpp и гибрид на батчах 1, 2, 4 и 8. |
 
 `LENGTH_SET = "short"` проверяет 82, 512 и 513 токенов, `"1k-4k"` проверяет 1024, 2048 и 4096, а `"both"` включает все шесть длин. Каждый из трёх TRT-режимов делает по два замера и выдаёт один токен. Гибридный запуск делает по одному замеру на каждую из трёх конфигураций и выдаёт четыре токена. Окно локального attention Gemma‑4 равно 512 во всех режимах.
 
@@ -72,6 +80,10 @@ run_live(args, cwd=checkout)
 Для `ple-ab` используются фиксированные длины и две отдельные загрузки одного W8A16-чекпойнта. В `summary.json` сохраняются фактическое расположение PLE, время prefill, TTFT, VRAM и отдельные профили PLE, attention и CUDA-ядер с GEMM/GEMV/matmul в имени. Времена CPU и GPU в профиле могут перекрываться. Профилированные запросы идут после замеров и не входят в медианы.
 
 В `swa-ab` обе конфигурации используют CPU PLE, FP16 KV и прогревают все три длины перед замерами. FlashInfer получает исходные GQA-головки и параметр окна. На глобальных слоях работает Efficient SDPA. Перед замерами результат локального FA2 сверяется с Math SDPA для выбранных длин. Файл `summary.json` содержит сравнение `swa_comparison`, а лог и `swa-fa2/efficient_probe.json` содержат диагностику выбранных ядер.
+
+В `batch-ab` есть однородные батчи по 1024 и 4096 токенов и смешанные батчи с длинами 1024, 4096, 512, 2048. Для каждого размера оба движка загружаются один раз и остаются в VRAM на время сравнения. TRT использует CPU PLE и бюджет контекстного forward в `512 × batch_size` токенов. llama.cpp отправляет до 512 токенов на последовательность за вызов prefill и по одному токену на последовательность за вызов decode. Гибрид переносит FP16 KV готовых последовательностей из живых страниц TRT напрямую в слоты llama.cpp и запускает совместный decode после готовности всего батча.
+
+`batch-bench/<timestamp>/summary.json` показывает throughput prefill, полное время батча и попарные ускорения. Время prefill TRT отсчитывается от начала первого контекстного forward до конца последнего. `measurements.jsonl` содержит фактические размеры контекстных и decode-forward, размеры групп переноса, TTFT и токены. Для смешанных батчей нативный TRT может совмещать prefill и decode. Время `decode_only_cuda_ms` относится к forward, которые содержат только decode.
 
 ## Эксперименты с переносом KV
 

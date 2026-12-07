@@ -38,14 +38,14 @@ class Placement:
     dtype: int
 
 
-def sections(n, pair):
+def sections(n, pair, streams=1):
     offsets, _ = export_layout(n)
     for layers in (GLOBAL, SWA):
         start = position_start(layers[0], n)
         count = n - start
         cells = b"".join(struct.pack("<iIi", pos, 1, 0) for pos in range(start, n))
         # Hadamard rotation is disabled for all target types.
-        yield struct.pack("<II", 1, count) + cells + struct.pack("<IIII", 0, len(layers), 0, 0), None
+        yield struct.pack("<II", streams, count) + cells + struct.pack("<IIII", 0, len(layers), 0, 0), None
         for kind, precision in zip(KINDS, pair, strict=True):
             dtype, block, block_bytes = TYPE[precision]
             for layer in layers:
@@ -55,21 +55,26 @@ def sections(n, pair):
                 row = row_values // block * block_bytes
                 yield struct.pack("<iQ", dtype, row), Placement(
                     offsets[layer, kind], count * fp16_row, count * row, dtype)
+        # Restore uses the nonempty stream as the selected destination sequence.
+        # The remaining stream headers must still be present for each KV pool.
+        yield bytes(4 * (streams - 1)), None
 
 
-def plan(n, pair):
-    parts = list(sections(n, pair))
+def plan(n, pair, *, streams=1):
+    if not 1 <= streams <= 8:
+        raise ValueError("Expected 1–8 KV streams")
+    parts = list(sections(n, pair, streams))
     placements = [op for _, op in parts if op is not None]
     return b"".join(header for header, _ in parts), placements, sum(op.target_bytes for op in placements)
 
 
-def make_control(record, pair, forced=()):
+def make_control(record, pair, forced=(), *, streams=1):
     prompt = record["prompt_ids"]
     n = len(prompt)
     _, expected = export_layout(n)
     if n != record["length"] or expected != record["bytes"]:
         raise ValueError("TRT snapshot differs from its arena slot")
-    metadata, placements, size = plan(n, pair)
+    metadata, placements, size = plan(n, pair, streams=streams)
     header = struct.pack("<4s8IQ", b"KVC3", n, record["first_token"], len(metadata), size, len(forced),
                          expected, len(placements), position_start(SWA[0], n), record["offset"])
     ops = b"".join(struct.pack("<4I", o.source_offset, o.source_bytes, o.target_bytes, o.dtype)
