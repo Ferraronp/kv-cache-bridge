@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from colab_t4 import experiments, prefill_smoke
+from colab_t4 import experiments, prefill_smoke, trt_runtime
 from colab_t4.bench_layout import TYPE, plan
 from colab_t4.config import Config, Run
 from colab_t4.experiment_assets import reuse_trt_checkpoint
@@ -71,6 +71,43 @@ class Memory:
 
 
 class ExperimentsTest(unittest.TestCase):
+    def test_trt_install_retries_an_incomplete_read_with_the_cached_wheel(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run = Run(Config(), root, (8, 9))
+            wheel = root / trt_runtime.WHEEL
+            wheel.touch()
+            command = """
+import sys
+from pathlib import Path
+marker, wheel = map(Path, sys.argv[1:3])
+assert str(wheel) in sys.argv[3:]
+if not marker.exists():
+    marker.touch()
+    print("ERROR: Could not install packages due to an OSError: IncompleteRead(0 bytes read, 1 more expected)")
+    raise SystemExit(1)
+print("Installed from the cached wheel")
+"""
+            pip = [sys.executable, "-c", command, root / "attempted", wheel]
+            with patch.object(trt_runtime, "sleep"):
+                trt_runtime.install_runtime_dependencies(run, pip, wheel, (), {})
+            self.assertIn("IncompleteRead", (root / "install-trt-runtime.log").read_text())
+            self.assertIn("Installed from the cached wheel",
+                          (root / "install-trt-runtime-attempt-2.log").read_text())
+            self.assertFalse((root / "install-trt-runtime-attempt-3.log").exists())
+
+    def test_trt_install_does_not_retry_a_dependency_conflict(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run = Run(Config(), root, (8, 9))
+            pip = [sys.executable, "-c", (
+                "print('WARNING: Retrying after an IncompleteRead'); "
+                "print('ERROR: ResolutionImpossible'); raise SystemExit(1)"
+            )]
+            with self.assertRaisesRegex(RuntimeError, "install-trt-runtime exited with code 1"):
+                trt_runtime.install_runtime_dependencies(run, pip, root / trt_runtime.WHEEL, (), {})
+            self.assertFalse((root / "install-trt-runtime-attempt-2.log").exists())
+
     def test_checkpoint_lookup_uses_another_complete_conversion(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

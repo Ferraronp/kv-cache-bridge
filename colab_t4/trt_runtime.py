@@ -3,10 +3,12 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from time import sleep
 import zipfile
 
 from .config import SUPPORT, TRT_VERSION, environment, sha256
@@ -24,6 +26,11 @@ REQUIREMENTS = (
 TOOLCHAIN = tuple(f"{name}>=13.0,<13.1" for name in (
     "nvidia-cuda-nvcc", "nvidia-cuda-crt", "nvidia-cuda-cccl", "nvidia-nvvm",
 ))
+TRANSIENT_PIP_ERROR = re.compile(
+    r"IncompleteRead|incomplete-download|connection (?:broken|reset|aborted)|"
+    r"read timed out|ReadTimeoutError|(?:500|502|503|504) (?:Server Error|error responses)",
+    re.IGNORECASE,
+)
 
 
 def install_system_libs(run):
@@ -98,9 +105,34 @@ def runtime_environment(cfg, toolkit, *, bootstrap=False):
     return env, toolkit, Path(sites)
 
 
+def install_runtime_dependencies(run, pip, wheel, requirements, env):
+    cmd = [
+        *pip, "install", "--prefer-binary",
+        "--only-binary=torch,torchvision,triton,tensorrt-cu13-bindings",
+        "--extra-index-url", TORCH_INDEX, "--extra-index-url", NVIDIA_INDEX,
+        wheel, *requirements,
+    ]
+    for attempt in range(1, 4):
+        name = "install-trt-runtime" if attempt == 1 else f"install-trt-runtime-attempt-{attempt}"
+        code = run.logged(name, cmd, env=env, timeout=5400, check=False)
+        if code == 0:
+            return
+        log = run.output / f"{name}.log"
+        errors = (line for line in log.read_text(errors="replace").splitlines()
+                  if line.lstrip().lower().startswith("error:"))
+        if attempt == 3 or code == 124 or not any(TRANSIENT_PIP_ERROR.search(line) for line in errors):
+            raise RuntimeError(f"{name} exited with code {code}. See {log}")
+        print(f"pip download interrupted. Retrying installation with the cached wheel ({attempt + 1}/3).",
+              flush=True)
+        sleep(2 * attempt)
+
+
 def prepare_trt(run):
     cfg = run.config
     env = environment()
+    env.setdefault("PIP_TIMEOUT", "60")
+    env.setdefault("PIP_RETRIES", "8")
+    env.setdefault("PIP_RESUME_RETRIES", "8")
     py = cfg.trt_python
     if not py.exists():
         if not shutil.which("uv"):
@@ -113,7 +145,9 @@ def prepare_trt(run):
     wheel_dir = cfg.cache_dir / "trt-wheels"
     wheel_dir.mkdir(parents=True, exist_ok=True)
     wheel = wheel_dir / WHEEL
-    if not wheel.is_file():
+    if wheel.is_file():
+        print(f"Using cached TensorRT-LLM wheel: {wheel}", flush=True)
+    else:
         with TemporaryDirectory(prefix="download-", dir=wheel_dir) as temp:
             run.logged("download-official-trt", [*pip, "download", "--no-deps", "--only-binary=:all:",
                        "--index-url", NVIDIA_INDEX, "--dest", temp, f"tensorrt-llm=={TRT_VERSION}"],
@@ -133,12 +167,7 @@ def prepare_trt(run):
         reused = False
     if not reused:
         receipt.unlink(missing_ok=True)
-        run.logged("install-trt-runtime", [
-            *pip, "install", "--prefer-binary",
-            "--only-binary=torch,torchvision,triton,tensorrt-cu13-bindings",
-            "--extra-index-url", TORCH_INDEX, "--extra-index-url", NVIDIA_INDEX,
-            wheel, *requirements,
-        ], env=env, timeout=5400)
+        install_runtime_dependencies(run, pip, wheel, requirements, env)
     wheel_probe = (
         "import json, importlib.metadata as m; "
         "d = m.distribution('tensorrt-llm'); "
