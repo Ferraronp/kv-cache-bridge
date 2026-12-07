@@ -15,7 +15,7 @@ from .models import GGUF_FILENAME, Models, cached_t512_checkpoint
 from .resident_assets import COMMIT, TAG
 from .resident_layout import TARGET_FORMATS
 from .support.patch_ple import CPU_METHODS, MODEL_FILE, STOCK_FORWARD
-from .trt_runtime import WHEEL, cuda_13_home, runtime_environment
+from .trt_runtime import INSTALLED_TRT_IDENTITY, WHEEL, cuda_13_home, runtime_environment
 
 BASE_ADAPTER = "adapter-df9c692f5463c6b9"
 
@@ -28,13 +28,8 @@ def reuse_trt(run):
         raise FileNotFoundError("Existing SM89 TRT runtime receipt, Python, or official wheel is missing")
     identity = read_json(receipt)
     env, toolkit, sites = runtime_environment(cfg, cuda_13_home())
-    installed = subprocess.check_output([cfg.trt_python, "-c", """
-import importlib.metadata as meta
-import json
-d = meta.distribution('tensorrt-llm')
-archive = json.loads(d.read_text('direct_url.json') or '{}').get('archive_info', {})
-print(json.dumps([d.version, archive.get('hashes', {}).get('sha256') or archive.get('hash', '').removeprefix('sha256=')]))
-"""], env=env, text=True, timeout=30)
+    installed = subprocess.check_output([cfg.trt_python, "-c", INSTALLED_TRT_IDENTITY],
+                                        env=env, text=True, timeout=30)
     if identity.get("wheel") != WHEEL or json.loads(installed) != [TRT_VERSION, identity.get("sha256")]:
         raise RuntimeError("Installed TRT package differs from its existing runtime receipt")
     with zipfile.ZipFile(wheel) as archive:

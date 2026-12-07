@@ -77,20 +77,22 @@ class ExperimentsTest(unittest.TestCase):
             run = Run(Config(), root, (8, 9))
             wheel = root / trt_runtime.WHEEL
             wheel.touch()
-            command = """
-import sys
-from pathlib import Path
-marker, wheel = map(Path, sys.argv[1:3])
-assert str(wheel) in sys.argv[3:]
-if not marker.exists():
-    marker.touch()
-    print("ERROR: Could not install packages due to an OSError: IncompleteRead(0 bytes read, 1 more expected)")
-    raise SystemExit(1)
-print("Installed from the cached wheel")
-"""
-            pip = [sys.executable, "-c", command, root / "attempted", wheel]
-            with patch.object(trt_runtime, "sleep"):
-                trt_runtime.install_runtime_dependencies(run, pip, wheel, (), {})
+            digest = "a" * 64
+
+            def mock_uv(command, log, env, timeout):
+                self.assertEqual(command[:5], ["uv", "pip", "install", "--python", run.config.trt_python])
+                self.assertIn(f"tensorrt-llm @ {wheel.as_uri()}#sha256={digest}", command)
+                self.assertIn(trt_runtime.TORCH_INDEX, command)
+                self.assertIn(trt_runtime.NVIDIA_INDEX, command)
+                if log.name == "install-trt-runtime.log":
+                    log.write_text("error: Failed to download a dependency\n"
+                                   "  Caused by: IncompleteRead(0 bytes read, 1 more expected)\n")
+                    return 1
+                log.write_text("Installed from the cached wheel\n")
+                return 0
+
+            with patch.object(trt_runtime, "sleep"), patch.object(trt_runtime, "stream_logged", side_effect=mock_uv):
+                trt_runtime.install_runtime_dependencies(run, "uv", wheel, digest, (), {})
             self.assertIn("IncompleteRead", (root / "install-trt-runtime.log").read_text())
             self.assertIn("Installed from the cached wheel",
                           (root / "install-trt-runtime-attempt-2.log").read_text())
@@ -100,13 +102,14 @@ print("Installed from the cached wheel")
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             run = Run(Config(), root, (8, 9))
-            pip = [sys.executable, "-c", (
-                "print('WARNING: Retrying after an IncompleteRead'); "
-                "print('ERROR: ResolutionImpossible'); raise SystemExit(1)"
-            )]
-            with self.assertRaisesRegex(RuntimeError, "install-trt-runtime exited with code 1"):
-                trt_runtime.install_runtime_dependencies(run, pip, root / trt_runtime.WHEEL, (), {})
-            self.assertFalse((root / "install-trt-runtime-attempt-2.log").exists())
+            def mock_uv(command, log, env, timeout):
+                log.write_text("WARNING: Retrying after an IncompleteRead\nerror: ResolutionImpossible\n")
+                return 1
+
+            with patch.object(trt_runtime, "stream_logged", side_effect=mock_uv) as streamed:
+                with self.assertRaisesRegex(RuntimeError, "install-trt-runtime exited with code 1"):
+                    trt_runtime.install_runtime_dependencies(run, "uv", root / trt_runtime.WHEEL, "a" * 64, (), {})
+            streamed.assert_called_once()
 
     def test_checkpoint_lookup_uses_another_complete_conversion(self):
         with TemporaryDirectory() as tmp:

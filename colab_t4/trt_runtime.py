@@ -14,6 +14,7 @@ import zipfile
 from .config import SUPPORT, TRT_VERSION, environment, sha256
 from .kv_layout import save_json
 from .support.patch_ple import MODEL_FILE
+from .workflow import stream_logged
 
 NVIDIA_INDEX = "https://pypi.nvidia.com"
 TORCH_INDEX = "https://download.pytorch.org/whl/cu130"
@@ -26,11 +27,27 @@ REQUIREMENTS = (
 TOOLCHAIN = tuple(f"{name}>=13.0,<13.1" for name in (
     "nvidia-cuda-nvcc", "nvidia-cuda-crt", "nvidia-cuda-cccl", "nvidia-nvvm",
 ))
-TRANSIENT_PIP_ERROR = re.compile(
+TRANSIENT_INSTALL_ERROR = re.compile(
     r"IncompleteRead|incomplete-download|connection (?:broken|reset|aborted)|"
-    r"read timed out|ReadTimeoutError|(?:500|502|503|504) (?:Server Error|error responses)",
+    r"(?:read|request) timed out|ReadTimeoutError|request failed after \d+ retries|"
+    r"(?:500|502|503|504) (?:Server Error|error responses)",
     re.IGNORECASE,
 )
+INSTALLED_TRT_IDENTITY = """
+import importlib.metadata as metadata
+import json
+from urllib.parse import parse_qs, urlsplit
+
+distribution = metadata.distribution('tensorrt-llm')
+origin = json.loads(distribution.read_text('direct_url.json') or '{}')
+archive = origin.get('archive_info', {})
+digest = archive.get('hashes', {}).get('sha256') or archive.get('hash', '').removeprefix('sha256=')
+url = urlsplit(origin.get('url', ''))
+if not digest and url.scheme == 'file':
+    digest = parse_qs(url.fragment).get('sha256', [None])[0]
+identity = [distribution.version, digest]
+print(json.dumps(identity))
+"""
 
 
 def install_system_libs(run):
@@ -105,24 +122,40 @@ def runtime_environment(cfg, toolkit, *, bootstrap=False):
     return env, toolkit, Path(sites)
 
 
-def install_runtime_dependencies(run, pip, wheel, requirements, env):
+def require_uv(run, env):
+    if not (uv := shutil.which("uv")):
+        run.logged("install-uv", [sys.executable, "-m", "pip", "install", "uv==0.12.23"], env=env, timeout=360)
+        uv = shutil.which("uv")
+    if uv is None:
+        raise RuntimeError("uv installation completed but the executable is missing from PATH")
+    return uv
+
+
+def install_runtime_dependencies(run, uv, wheel, digest, requirements, env):
+    wheel_spec = f"tensorrt-llm @ {wheel.absolute().as_uri()}#sha256={digest}"
     cmd = [
-        *pip, "install", "--prefer-binary",
+        uv, "pip", "install", "--python", run.config.trt_python,
         "--only-binary=torch,torchvision,triton,tensorrt-cu13-bindings",
+        # Match pip's package selection across the configured registries.
+        "--index-strategy", "unsafe-best-match",
         "--extra-index-url", TORCH_INDEX, "--extra-index-url", NVIDIA_INDEX,
-        wheel, *requirements,
+        wheel_spec, *requirements,
     ]
     for attempt in range(1, 4):
         name = "install-trt-runtime" if attempt == 1 else f"install-trt-runtime-attempt-{attempt}"
-        code = run.logged(name, cmd, env=env, timeout=5400, check=False)
+        log = run.output / f"{name}.log"
+        print(f"▶ {name} (uv) → {log.name}", flush=True)
+        try:
+            code = stream_logged(cmd, log, env, 5400)
+        except TimeoutError as exc:
+            raise RuntimeError(f"{name} timed out. See {log}") from exc
         if code == 0:
             return
-        log = run.output / f"{name}.log"
-        errors = (line for line in log.read_text(errors="replace").splitlines()
-                  if line.lstrip().lower().startswith("error:"))
-        if attempt == 3 or code == 124 or not any(TRANSIENT_PIP_ERROR.search(line) for line in errors):
+        transcript = log.read_text(errors="replace")
+        error = re.search(r"^\s*error:", transcript, re.IGNORECASE | re.MULTILINE)
+        if attempt == 3 or error is None or not TRANSIENT_INSTALL_ERROR.search(transcript[error.start():]):
             raise RuntimeError(f"{name} exited with code {code}. See {log}")
-        print(f"pip download interrupted. Retrying installation with the cached wheel ({attempt + 1}/3).",
+        print(f"Download interrupted. Retrying uv installation with the cached wheel ({attempt + 1}/3).",
               flush=True)
         sleep(2 * attempt)
 
@@ -133,11 +166,14 @@ def prepare_trt(run):
     env.setdefault("PIP_TIMEOUT", "60")
     env.setdefault("PIP_RETRIES", "8")
     env.setdefault("PIP_RESUME_RETRIES", "8")
+    env.setdefault("UV_CACHE_DIR", str(cfg.cache_dir / "uv"))
+    env.setdefault("UV_HTTP_TIMEOUT", "60")
+    env.setdefault("UV_HTTP_RETRIES", "5")
     py = cfg.trt_python
+    uv = None
     if not py.exists():
-        if not shutil.which("uv"):
-            run.logged("install-uv", [sys.executable, "-m", "pip", "install", "uv==0.12.23"], env=env, timeout=360)
-        run.logged("create-python312", ["uv", "venv", "--python", "3.12", "--managed-python", "--seed",
+        uv = require_uv(run, env)
+        run.logged("create-python312", [uv, "venv", "--python", "3.12", "--managed-python", "--seed",
                                        cfg.trt_env_dir], env=env, timeout=900)
     install_system_libs(run)
 
@@ -167,14 +203,8 @@ def prepare_trt(run):
         reused = False
     if not reused:
         receipt.unlink(missing_ok=True)
-        install_runtime_dependencies(run, pip, wheel, requirements, env)
-    wheel_probe = (
-        "import json, importlib.metadata as m; "
-        "d = m.distribution('tensorrt-llm'); "
-        "archive = json.loads(d.read_text('direct_url.json') or '{}').get('archive_info', {}); "
-        "digest = archive.get('hashes', {}).get('sha256') or archive.get('hash', '').removeprefix('sha256='); "
-        f"assert digest == {digest!r}, digest"
-    )
+        install_runtime_dependencies(run, uv or require_uv(run, env), wheel, digest, requirements, env)
+    wheel_probe = INSTALLED_TRT_IDENTITY + f"\nassert identity == {[TRT_VERSION, digest]!r}, identity"
     if run.logged("installed-wheel-sha", [py, "-c", wheel_probe], env=env, timeout=45, check=False):
         run.logged("install-official-wheel", [*pip, "install", "--no-deps", "--force-reinstall", wheel],
                    env=env, timeout=900)
