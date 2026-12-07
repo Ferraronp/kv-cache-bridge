@@ -18,6 +18,7 @@ from colab_t4.experiment_transfer import ROUTES, destination_hash, transfer
 from colab_t4.experiments import LENGTHS, EXTENDED, rotate_routes
 from colab_t4.kv_layout import GLOBAL, SWA, SWA_WINDOW, position_start, row_bytes, save_json
 from colab_t4.models import T512_MODEL_FORMAT, T512_MODEL_NAME, T512_MODEL_REPO
+from colab_t4.support.patch_ple import use_gpu_ple
 from colab_t4.resident_layout import SOURCE_TYPES, TARGET_FORMATS, prompt_ids
 from colab_t4.run_bench import llama_worker
 from colab_t4.workflow import stream_logged
@@ -71,6 +72,76 @@ class Memory:
 
 
 class ExperimentsTest(unittest.TestCase):
+    def test_gpu_ple_uses_parent_placement_and_copies_slices_to_final_weight(self):
+        copies = []
+
+        class Destination:
+            device = SimpleNamespace(type="cuda")
+            dtype = "float16"
+            shape = (3, 1 << 23)
+
+            def element_size(self):
+                return 2
+
+            def __getitem__(self, index):
+                def copy(source, non_blocking):
+                    copies.append((index, source, non_blocking))
+                return SimpleNamespace(copy_=copy)
+
+        class Source:
+            shape = Destination.shape
+
+            def __getitem__(self, index):
+                return index
+
+        class BaseEmbedding:
+            def _apply(self, transform, recurse=True):
+                return transform
+
+            def forward(self, input_ids):
+                return input_ids + 1
+
+        class Embedding(BaseEmbedding):
+            tp_size = 1
+            padding_size = 0
+            embed_scale = 2
+            weight = SimpleNamespace(numel=lambda: 1 << 30, data=Destination())
+
+            def _apply(self, transform, recurse=True):
+                raise AssertionError("CPU placement should be bypassed")
+
+        use_gpu_ple(Embedding, lambda: lambda method: method)
+        embedding = Embedding()
+        self.assertEqual(embedding._apply("parent allocation"), "parent allocation")
+        self.assertEqual(embedding.forward(4), 10)
+        embedding.load_weights([{"weight": Source()}])
+        self.assertEqual(copies, [(slice(i, i + 1), slice(i, i + 1), False) for i in range(3)])
+
+    def test_ple_ab_keeps_cpu_results_after_a_gpu_failure(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run = Run(Config(lengths=(82, 4096), repeats=1), root, (8, 9))
+            cpu = root / "ple-cpu"
+            cpu.mkdir()
+            save_json(cpu / "run_status.json", {
+                "ple": {"runtime_weight_device": "cpu"}, "memory_after_warmup_mib": {"free": 64},
+            })
+
+            def worker(run, env, model, mode, *, ple_device):
+                self.assertEqual(mode, "chunked")
+                if ple_device == "cuda":
+                    raise RuntimeError("CUDA out of memory")
+                return []
+
+            with (
+                patch.object(prefill_smoke, "run_worker", side_effect=worker),
+                patch.object(prefill_smoke, "summarize", return_value=[{"length": 82}]),
+            ):
+                self.assertEqual(prefill_smoke.run_ple_ab(run, {}, root / "checkpoint"), 2)
+            summary = prefill_smoke.read_json(root / "summary.json")
+            self.assertEqual(summary["cpu"]["placement"]["runtime_weight_device"], "cpu")
+            self.assertEqual(summary["errors"]["cuda"], "CUDA out of memory")
+
     def test_trt_install_retries_an_incomplete_read_with_the_cached_wheel(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -162,7 +233,7 @@ class ExperimentsTest(unittest.TestCase):
             output = Path(tmp)
             lengths = (82, 512, 513, 1024, 2048, 4096)
             self.assertEqual(prefill_smoke.LENGTH_SETS["both"], lengths)
-            run = Run(Config(lengths=lengths, decode_tokens=1), output, (8, 9))
+            run = Run(Config(lengths=lengths, repeats=2, decode_tokens=1), output, (8, 9))
             model = output / "model"
             for mode in ("single-pass", "direct-kv", "chunked"):
                 chunked = mode == "chunked"

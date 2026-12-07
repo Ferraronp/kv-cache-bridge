@@ -11,7 +11,8 @@ import traceback
 
 from .config import SUPPORTED_SMS, T512_ATTENTION, T512_CONTEXT, prefill_controls
 from .kv_layout import GLOBAL, KINDS, SWA_WINDOW, export_layout, page_spans, position_start, row_bytes, save_json
-from .support.patch_ple import TAG as PLE_TAG
+from .prefill_profile import profile_forward, summarize_profile
+from .support.patch_ple import TAG as PLE_TAG, use_gpu_ple
 
 outdir = Path(sys.argv[1])
 outdir.mkdir(parents=True, exist_ok=True)
@@ -20,6 +21,8 @@ cfg = json.loads(Path(sys.argv[3]).read_text())
 resident = cfg.get("resident", False)
 experiment = cfg.get("experiment", False)
 prefill_only = cfg.get("prefill_only", False)
+ple_device = cfg.get("ple_device", "cpu")
+profile_prefill = cfg.get("profile_prefill", False)
 context = cfg.get("context", T512_CONTEXT) if experiment or prefill_only else T512_CONTEXT
 mode = cfg.get("prefill_mode", "chunked" if cfg.get("chunked_prefill", True) else "single-pass")
 controls = prefill_controls(mode, context)
@@ -109,6 +112,8 @@ try:
         raise RuntimeError("The TRT request plan does not fit the T512 context or chunk budget")
     if prefill_only and (resident or experiment):
         raise ValueError("Standalone prefill cannot share a worker with the resident experiments")
+    if ple_device not in ("cpu", "cuda") or ((ple_device == "cuda" or profile_prefill) and not prefill_only):
+        raise ValueError("GPU PLE and prefill profiling require the standalone TRT worker")
     device = torch.cuda.get_device_properties(0)
     status.update(gpu=device.name, sm=list(torch.cuda.get_device_capability()), torch=str(torch.__version__))
     if torch.cuda.get_device_capability() not in SUPPORTED_SMS:
@@ -138,7 +143,11 @@ try:
     if (PLE_TAG not in inspect.getsource(ple_cls)
             or ple_hash != os.environ.get("TRTLLM_PLE_LOADER_PATCH_SHA256")):
         raise RuntimeError("The verified T512 CPU PLE patch is missing. Run the environment preparation.")
-    status["ple_cpu_offload"] = {"tag": PLE_TAG, "sha256": ple_hash}
+    status["ple"] = {"device": ple_device, "base_patch_tag": PLE_TAG, "base_patch_sha256": ple_hash}
+    if ple_device == "cuda":
+        use_gpu_ple(ple_cls, torch.inference_mode)
+    else:
+        status["ple_cpu_offload"] = {"tag": PLE_TAG, "sha256": ple_hash}
 
     gm.IS_FLASHINFER_AVAILABLE = False  # PyTorch GELU, as in T512.
     # Use the same Torch RMSNorm reference as T512 for the probe and
@@ -166,7 +175,7 @@ try:
     pool_tokens = cfg.get("kv_pool_tokens") if resident else None
     status.update(kv_pool_tokens_requested=pool_tokens, kv_pool_free_fraction=cfg["kv_pool_fraction"])
     write("run_status.json", status)
-    print(f"Loading TRT with a {prefill_budget}-token budget and chunked prefill={chunked_prefill}",
+    print(f"Loading TRT with a {prefill_budget}-token budget, chunked prefill={chunked_prefill} and PLE={ple_device}",
           model_dir, flush=True)
     t0 = time.perf_counter()
     source_dtype = torch.float8_e4m3fn if source_format == "fp8" else torch.float16
@@ -218,8 +227,11 @@ try:
     shared_sources = {}
 
     def check_model_layout(model):
-        if model.embed_tokens_per_layer.weight.device.type != "cpu":
-            raise RuntimeError("T512 PLE weights lost CPU residency")
+        ple_weight = model.embed_tokens_per_layer.weight
+        if ple_weight.device.type != ple_device:
+            raise RuntimeError(f"Expected PLE weights on {ple_device}, found {ple_weight.device}")
+        status["ple"]["runtime_weight_device"] = str(ple_weight.device)
+        status["ple"]["weight_mib"] = ple_weight.numel() * ple_weight.element_size() / 1024**2
         if len(model.layers) != count:
             raise RuntimeError("Unexpected Gemma4 runtime layer count")
         sources = {}
@@ -233,7 +245,8 @@ try:
                         or layers[idx] != layers[source_idx]):
                     raise RuntimeError(f"Unexpected shared KV mapping: {idx} -> {source_idx}")
                 sources[str(idx)] = source_idx
-        status["ple_cpu_offload"]["runtime_weight_device"] = "cpu"
+        if ple_device == "cpu":
+            status["ple_cpu_offload"]["runtime_weight_device"] = "cpu"
         status["layer_to_source"] = sources
         return sources
 
@@ -357,7 +370,11 @@ try:
         torch.cuda.nvtx.range_push(f"trt_prefill/{case['id']}")
         try:
             start.record()
-            logits = original_forward(self, *args, **kwargs)
+            if case.get("profile"):
+                logits, profile = profile_forward(torch, self.model, original_forward, self, *args, **kwargs)
+                record.setdefault("profile_chunks", []).append(profile)
+            else:
+                logits = original_forward(self, *args, **kwargs)
             end.record()
             progress(case, "prefill_chunk_cuda_sync", processed=begin, chunk_end=end_pos)
             torch.cuda.synchronize()
@@ -440,6 +457,14 @@ try:
     gm.Gemma4ForCausalLM.forward = timed_forward
     try:
         if prefill_only:
+            lengths = sorted({case["length"] for case in cfg["cases"]})
+            if profile_prefill:
+                for length in lengths:
+                    print(f"PLE {ple_device}: warming {length} tokens", flush=True)
+                    prefill({"id": f"warm-{length}", "length": length}, None)
+                free, total = torch.cuda.mem_get_info()
+                status["memory_after_warmup_mib"] = {"free": free / 1024**2, "total": total / 1024**2}
+                write("run_status.json", status)
             records = []
             for case in cfg["cases"]:
                 torch.cuda.reset_peak_memory_stats()
@@ -451,6 +476,19 @@ try:
                 chunks = [chunk["stop"] - chunk["start"] for chunk in result["prefill_chunks"]]
                 print(f"{case['id']}: {chunks}, forward {result['prefill_cuda_event_ms']:.2f} ms, "
                       f"first token {result['request_first_token_wall_ms']:.2f} ms", flush=True)
+            if profile_prefill:
+                profiles = []
+                for length in lengths:
+                    print(f"PLE {ple_device}: profiling {length} tokens", flush=True)
+                    try:
+                        record = prefill({"id": f"profile-{length}", "length": length, "profile": True}, None)
+                        profiles.append(summarize_profile(length, record["profile_chunks"]))
+                    except Exception as exc:
+                        profiles.append({"length": length, "error": str(exc)})
+                        print(f"Profile failed after measurements: {exc}", flush=True)
+                        write("prefill_profile.json", profiles)
+                        break
+                    write("prefill_profile.json", profiles)
         elif resident:
             dev.call("load_quant", os.fsencode(cfg["cubin"]))
             control = Path(cfg["control"])

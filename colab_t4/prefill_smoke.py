@@ -19,6 +19,8 @@ LONG_LENGTHS = (1024, 2048, 4096)
 LENGTH_SETS = {"short": SHORT_LENGTHS, "1k-4k": LONG_LENGTHS, "both": SHORT_LENGTHS + LONG_LENGTHS}
 REPEATS = 2
 VARIANTS = (*TRT_PREFILL_MODES, "hybrid")
+PLE_LENGTHS = (82, 4096)
+PLE_REPEATS = 5
 REPORT_KEYS = {"single-pass": "single_pass", "direct-kv": "direct_kv", "chunked": "chunked_512", "hybrid": "hybrid"}
 
 
@@ -43,22 +45,24 @@ def trt_assets(run, supplied_model, *, prepare_missing):
     return model, dict(env, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
 
 
-def run_worker(run, env, model, mode):
+def run_worker(run, env, model, mode, *, ple_device=None):
     cfg = run.config
+    label = mode if ple_device is None else f"ple-{ple_device}"
     cases = [{"id": f"{length}-{repeat}", "length": length, "repeat": repeat}
-             for repeat in range(1, REPEATS + 1) for length in cfg.lengths]
-    controls = run.json(f"{mode}.json", {
+             for repeat in range(1, cfg.repeats + 1) for length in cfg.lengths]
+    controls = run.json(f"{label}.json", {
         "prefill_only": True, "context": cfg.context, **prefill_controls(mode, cfg.context),
         "kv_pool_fraction": cfg.kv_pool_fraction, "warm_seed": cfg.warm_seed,
         "warm_ids": WARM_IDS, "warm_steps": 0, "cases": cases,
+        "ple_device": ple_device or "cpu", "profile_prefill": ple_device is not None,
     })
-    output = run.output / mode
-    log = run.output / f"{mode}.log"
-    print(f"▶ {mode} → {log}", flush=True)
+    output = run.output / label
+    log = run.output / f"{label}.log"
+    print(f"▶ {label} → {log}", flush=True)
     code = stream_logged([cfg.trt_python, "-u", "-m", "colab_t4.trt_batch", output, model, controls],
                          log, env, cfg.trt_timeout)
     if code:
-        raise RuntimeError(f"{mode} exited with code {code}. See {log}")
+        raise RuntimeError(f"{label} exited with code {code}. See {log}")
     return read_json(output / "prefill_captures.json")
 
 
@@ -119,12 +123,12 @@ def hybrid_summary(row):
     return summary
 
 
-def summarize(records, lengths):
+def summarize(records, lengths, repeats=REPEATS):
     rows = []
     for length in lengths:
         samples = [row for row in records if row["length"] == length]
-        if len(samples) != REPEATS:
-            raise RuntimeError(f"Expected {REPEATS} measurements for {length} tokens")
+        if len(samples) != repeats:
+            raise RuntimeError(f"Expected {repeats} measurements for {length} tokens")
         rows.append({
             "length": length,
             "forward_chunks": [[c["stop"] - c["start"] for c in row["prefill_chunks"]] for row in samples],
@@ -146,10 +150,34 @@ def compare_prefill(candidate, baseline):
     } for current, old in zip(candidate, baseline, strict=True)]
 
 
+def run_ple_ab(run, env, model):
+    report = {"prefill_mode": "chunked", "chunk_tokens": 512, "repeats": run.config.repeats, "errors": {}}
+    for device in ("cpu", "cuda"):
+        output = run.output / f"ple-{device}"
+        try:
+            records = run_worker(run, env, model, "chunked", ple_device=device)
+            status = read_json(output / "run_status.json")
+            profile = output / "prefill_profile.json"
+            report[device] = {
+                "rows": summarize(records, run.config.lengths, run.config.repeats),
+                "placement": status["ple"], "memory_after_warmup_mib": status["memory_after_warmup_mib"],
+                "profile": read_json(profile) if profile.is_file() else [{"error": "No profiler report"}],
+            }
+        except Exception as exc:
+            report["errors"][device] = str(exc)
+            print(f"PLE {device} failed: {exc}", flush=True)
+        run.json("summary.json", report)
+    if "cpu" in report and "cuda" in report:
+        report["comparison"] = compare_prefill(report["cuda"]["rows"], report["cpu"]["rows"])
+    summary = run.json("summary.json", report)
+    print(f"Summary: {summary}", flush=True)
+    return 2 if report["errors"] else 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--variants", default="single-pass",
-                        help=f"Comma-separated subset of {','.join(VARIANTS)}, or all")
+                        help=f"Comma-separated subset of {','.join(VARIANTS)}, all, or the separate ple-ab run")
     parser.add_argument("--length-set", choices=LENGTH_SETS, default="short",
                         help="short: 82/512/513, 1k-4k: 1024/2048/4096, both: all six lengths")
     parser.add_argument("--compare-chunked", action="store_true", help="Run the 512-token baseline too")
@@ -159,17 +187,21 @@ def main():
     parser.add_argument("--gguf", type=Path, help="Path to a cached GGUF for the hybrid variant")
     parser.add_argument("--output-root", type=Path, default=STATE_DIR / "prefill-smoke")
     args = parser.parse_args()
+    ple_ab = args.variants == "ple-ab"
     variants = VARIANTS if args.variants == "all" else tuple(item.strip() for item in args.variants.split(","))
-    if set(variants) - set(VARIANTS) or len(set(variants)) != len(variants):
-        parser.error(f"Choose unique variants from {', '.join(VARIANTS)}, or all")
+    if not ple_ab and (set(variants) - set(VARIANTS) or len(set(variants)) != len(variants)):
+        parser.error(f"Choose unique variants from {', '.join(VARIANTS)}, all, or ple-ab on its own")
     if args.compare_chunked and "chunked" not in variants:
         variants += ("chunked",)
-    lengths = LENGTH_SETS[args.length_set]
-    run = Run.start(Config(lengths=lengths, repeats=REPEATS, decode_tokens=4, warm_tokens=1,
-                           trt_timeout=300, llama_timeout=180, output_root=args.output_root))
+    lengths = PLE_LENGTHS if ple_ab else LENGTH_SETS[args.length_set]
+    run = Run.start(Config(lengths=lengths, repeats=PLE_REPEATS if ple_ab else REPEATS,
+                           decode_tokens=4, warm_tokens=1, trt_timeout=600 if ple_ab else 300,
+                           llama_timeout=180, output_root=args.output_root))
     print(f"Prompt lengths: {', '.join(map(str, lengths))}", flush=True)
     print("Checking the cached TRT runtime and checkpoint", flush=True)
     model, env = trt_assets(run, args.trt_model, prepare_missing=args.prepare_missing)
+    if ple_ab:
+        return run_ple_ab(run, env, model)
 
     report = {}
     failures = {}
