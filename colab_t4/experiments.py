@@ -50,6 +50,8 @@ class Settings:
     architecture_all_formats: bool
     numerics_lengths: tuple
     stress_min_vram_delta_mib: int = 32
+    trt_request_timeout: int = 180
+    trt_progress: bool = False
 
     def __post_init__(self):
         for selected, allowed in ((self.groups, GROUPS), (self.lengths, LENGTHS + EXTENDED),
@@ -61,6 +63,8 @@ class Settings:
             raise ValueError("Lengths above 4096 require --extended")
         if not 2 <= self.tokens <= 128 or self.repeats < 1 or self.stress_transfers < 1:
             raise ValueError("Use 2–128 generated tokens and positive repeat counts")
+        if self.trt_request_timeout < 1:
+            raise ValueError("Choose a positive TRT request timeout in seconds")
         if set(self.groups) & {"pipelines", "numerics", "stress", "architectures"}:
             if self.sources[0] != "fp16" or self.targets[0] != "fp16":
                 raise ValueError("Pipelines, architectures, numerics and stress require FP16 first for the baseline")
@@ -185,9 +189,11 @@ class Suite:
                          "context": context, "control": str(tmp), "cases": [{"length": n} for n in lengths],
                          "uuid": self.uuid, "bridge": str(self.cuda.bridge), "cubin": str(self.cuda.cubin),
                          "warm_seed": cfg.warm_seed, "warm_ids": WARM_IDS, "warm_steps": cfg.warm_tokens,
+                         "trace_progress": self.s.trt_progress,
                          "kv_pool_fraction": cfg.kv_pool_fraction, "prefill_chunk_tokens": cfg.prefill_chunk_tokens})
         args = [cfg.trt_python, "-u", "-m", "colab_t4.trt_batch", out, self.models.trt, path]
-        with llama_worker(args, out.with_suffix(".log"), cfg.trt_timeout, env=self.env) as worker:
+        with llama_worker(args, out.with_suffix(".log"), cfg.trt_timeout, env=self.env,
+                          request_timeout=self.s.trt_request_timeout) as worker:
             worker("READY")
             yield worker
 
@@ -621,7 +627,8 @@ def settings_from_args(args):
                     routes=values(args.routes), repeats=args.repeats, tokens=args.tokens,
                     stress_transfers=args.stress_transfers, extended=args.extended,
                     retain_diagnostics=args.retain_diagnostics, architecture_all_formats=args.architecture_all_formats,
-                    numerics_lengths=values(args.numerics_lengths, int))
+                    numerics_lengths=values(args.numerics_lengths, int), trt_request_timeout=args.trt_request_timeout,
+                    trt_progress=args.trt_progress)
 
 
 def configure(args):
@@ -718,6 +725,8 @@ def main():
     parser.add_argument("--warm-tokens", default=16, type=int)
     parser.add_argument("--kv-pool-fraction", default=.12, type=float)
     parser.add_argument("--stress-transfers", default=100, type=int)
+    parser.add_argument("--trt-request-timeout", type=int, default=180, help="Seconds to wait for each TRT request reply")
+    parser.add_argument("--trt-progress", action="store_true", help="Log TRT IPC and prefill stages for diagnosis")
     parser.add_argument("--numerics-lengths", default="82,512,513,4096")
     parser.add_argument("--architecture-all-formats", action="store_true")
     parser.add_argument("--retain-diagnostics", action="store_true")

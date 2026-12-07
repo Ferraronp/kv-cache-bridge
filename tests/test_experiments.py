@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from pathlib import Path
 import sqlite3
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -11,6 +12,7 @@ from colab_t4.experiment_transfer import ROUTES, destination_hash, transfer
 from colab_t4.experiments import LENGTHS, EXTENDED, rotate_routes
 from colab_t4.kv_layout import GLOBAL, SWA, SWA_WINDOW, position_start, row_bytes
 from colab_t4.resident_layout import SOURCE_TYPES, TARGET_FORMATS, prompt_ids
+from colab_t4.run_bench import llama_worker
 
 
 class Memory:
@@ -128,6 +130,22 @@ class ExperimentsTest(unittest.TestCase):
             with sqlite3.connect(path) as db:
                 db.execute("INSERT INTO CUPTI_ACTIVITY_KIND_MEMCPY VALUES (5,6,2,17)")
             self.assertEqual(audit(path, rows)["status"], "failed")
+
+    def test_stalled_worker_reports_stage_and_runs_cleanup(self):
+        stalled = """import sys, threading
+print("READY", flush=True)
+input()
+print("prefill_chunk_forward", file=sys.stderr, flush=True)
+threading.Event().wait()
+"""
+        with TemporaryDirectory() as tmp:
+            cleanup = []
+            with self.assertRaisesRegex(TimeoutError, "prefill_chunk_forward"):
+                with llama_worker([sys.executable, "-u", "-c", stalled], Path(tmp) / "trt.log", 10,
+                                  on_error=lambda: cleanup.append(True), request_timeout=.3) as worker:
+                    self.assertEqual(worker("READY"), [])
+                    worker("FIRST", "PREFILL")
+            self.assertEqual(cleanup, [True])
 
 
 if __name__ == "__main__":

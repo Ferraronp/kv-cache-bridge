@@ -58,7 +58,7 @@ def quant_preflight(library, cubin, out):
 
 
 @contextmanager
-def llama_worker(args, log, timeout, *, on_error=None, env=None):
+def llama_worker(args, log, timeout, *, on_error=None, env=None, request_timeout=None):
     with log.open("w", encoding="utf-8") as stderr:
         proc = subprocess.Popen([str(x) for x in args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=stderr, text=True, bufsize=1, start_new_session=True, env=env)
@@ -76,10 +76,12 @@ def llama_worker(args, log, timeout, *, on_error=None, env=None):
             if command is not None:
                 proc.stdin.write(command + "\n")
                 proc.stdin.flush()
+            limit = timeout if expected == "READY" or request_timeout is None else request_timeout
             try:
-                reply = replies.get(timeout=timeout)
+                reply = replies.get(timeout=limit)
             except Empty:
-                raise TimeoutError(f"{log.name}: timed out awaiting {expected}") from None
+                tail = log.read_text(errors="replace")[-3500:]
+                raise TimeoutError(f"{log.name}: timed out after {limit}s awaiting {expected}\n{tail}") from None
             if not reply or reply.split(maxsplit=1)[0] != expected:
                 tail = log.read_text(errors="replace")[-3500:]
                 raise RuntimeError(f"{log.name}: expected {expected}, got {reply!r}\n{tail}")

@@ -42,6 +42,14 @@ def write(name, value):
     save_json(outdir / name, value)
 
 
+def progress(case, stage, **detail):
+    if not cfg.get("trace_progress"):
+        return
+    state = {"id": case["id"], "length": case["length"], "stage": stage, "unix_time": time.time(), **detail}
+    write("request_progress.json", state)
+    print(f"[TRT progress] {json.dumps(state)}", flush=True, file=sys.stderr)
+
+
 write("run_status.json", status)
 try:
     import torch
@@ -279,12 +287,14 @@ try:
             raise RuntimeError(f"{case['id']}: unexpected prefill chunk {begin}:{end_pos}")
         start = torch.cuda.Event(enable_timing=True)
         end = torch.cuda.Event(enable_timing=True)
+        progress(case, "prefill_chunk_forward", processed=begin, chunk_end=end_pos)
         prefill_start = time.perf_counter()
         torch.cuda.nvtx.range_push(f"trt_prefill/{case['id']}")
         try:
             start.record()
             logits = original_forward(self, *args, **kwargs)
             end.record()
+            progress(case, "prefill_chunk_cuda_sync", processed=begin, chunk_end=end_pos)
             torch.cuda.synchronize()
         finally:
             torch.cuda.nvtx.range_pop()
@@ -302,11 +312,14 @@ try:
                 torch.cuda.nvtx.range_pop()
         record["prefill_chunks"].append({"start": begin, "stop": end_pos, "wall_ms": wall_ms, "cuda_event_ms": gpu_ms})
         record["processed"] = end_pos
+        progress(case, "prefill_chunk_finished", processed=end_pos)
         if end_pos == len(ids):
             record["prefill_done"] = True
             if destination is not None:
+                progress(case, "placement_started", processed=end_pos)
                 record["snapshot"] = capture_pages(
                     meta, destination, len(ids), f"{'kv_live_place' if resident else 'kv_trt_export'}/{case['id']}", case)
+                progress(case, "placement_finished", processed=end_pos)
         return logits
 
     def prefill(case, destination):
@@ -314,6 +327,7 @@ try:
         ids = prompt_ids(case["length"], case.get("variant", 0))
         record = {**case, "prompt_ids": ids, "processed": 0, "prefill_chunks": []}
         active = (case, ids, destination, record)
+        progress(case, "generate_submitted", processed=0)
         before = time.perf_counter()
         if experiment:
             steps = case["steps"] if destination is None else 1
@@ -352,6 +366,7 @@ try:
                       output_tokens=list(map(int, output.token_ids)),
                       prefill_model_wall_ms=sum(x["wall_ms"] for x in record["prefill_chunks"]),
                       prefill_cuda_event_ms=sum(x["cuda_event_ms"] for x in record["prefill_chunks"]))
+        progress(case, "generation_finished", processed=record["processed"])
         active = None
         return record
 
@@ -372,12 +387,15 @@ try:
                 if command == "NATIVE":
                     result = prefill(case, None)
                 else:
+                    progress(case, "ipc_map_started", processed=0)
                     with open_receive_plan(dev, control / "receive.bin", case["length"], case["pair"]) as destinations:
                         map_ms = (time.perf_counter() - map_start) * 1000
                         result = prefill(case, destinations)
+                        progress(case, "ipc_close_started", processed=result["processed"])
                         close_start = time.perf_counter()
                     result["ipc_map_wall_ms"] = map_ms + (time.perf_counter() - close_start) * 1000
                 save_json(control / "trt_result.json", result)
+                progress(case, "response_ready", processed=result["processed"])
                 print("PLACED" if command == "PREFILL" else "DONE", flush=True, file=protocol)
         else:
             records = []
