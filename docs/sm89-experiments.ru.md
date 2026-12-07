@@ -1,6 +1,6 @@
 # Эксперименты на L4 в существующем Colab
 
-## Короткая проверка TRT prefill одним проходом
+## Короткая проверка вариантов prefill
 
 Вставь одну ячейку в подготовленный Colab с L4. Она подхватит код из отдельной ветки и запустит его с теми же кешированными весами и TRT-окружением.
 
@@ -9,18 +9,30 @@ from pathlib import Path
 import subprocess as sp
 import sys
 
+VARIANTS = "all"  # @param ["single-pass", "direct-kv", "chunked", "hybrid", "all"]
+HYBRID_PREFILL = "direct-kv"  # @param ["single-pass", "direct-kv", "chunked"]
+
 base = Path("/content/kv-cache-bridge-l4")
 sp.run(["git", "-C", str(base), "fetch", "--no-tags", "origin", "l4-single-pass-prefill"], check=True)
 rev = sp.check_output(["git", "-C", str(base), "rev-parse", "FETCH_HEAD"], text=True).strip()
 checkout = Path(f"/content/kv-prefill-{rev}")
 if not checkout.exists():
     sp.run(["git", "-C", str(base), "worktree", "add", "--detach", str(checkout), rev], check=True)
-sp.run([sys.executable, "-u", "-m", "colab_t4.prefill_smoke"], cwd=checkout, check=True)
+sp.run([sys.executable, "-u", "-m", "colab_t4.prefill_smoke", "--variants", VARIANTS,
+        "--hybrid-prefill", HYBRID_PREFILL], cwd=checkout, check=True)
 ```
 
-По умолчанию выполняются один общий прогрев и по два замера на 82, 512 и 513 токенах. TRT заполняет кэш одним проходом и генерирует один токен. Окно локального attention равно 512. Для A/B добавь `"--compare-chunked"` в последний вызов. Второй воркер загрузит ту же модель и повторит замеры с чанками по 512.
+| Режим | Что измеряет |
+| --- | --- |
+| `chunked` | Текущий TRT с чанками по 512. |
+| `single-pass` | TRT с одним проходом по всему промпту. |
+| `direct-kv` | Один проход с использованием свежих K и V в слоях, которые их записывают. Страницы KV заполняются для разделяющих кэш слоёв, decode и экспорта. |
+| `hybrid` | TRT prefill → FP16 KV через CUDA IPC → llama.cpp decode. В том же прогоне обе модели остаются в VRAM, пока отдельно измеряются нативные TRT и llama.cpp. |
+| `all` | Четыре режима последовательно. В гибриде используется выбранный `HYBRID_PREFILL`. |
 
-Путь к `summary.json` печатается в конце. В нём есть размеры фактических проходов, медианы prefill и задержки до первого токена, пиковые аллокации PyTorch и ID первого токена. Сырые замеры и диагностика ядра лежат в каталоге того же запуска.
+Длины промпта фиксированы на 82, 512 и 513 токенах. Каждый из трёх TRT-режимов делает по два замера и выдаёт один токен. Гибридный запуск делает по одному замеру на каждую из трёх конфигураций и выдаёт четыре токена. Окно локального attention Gemma‑4 равно 512 во всех режимах.
+
+Путь к `summary.json` печатается в конце. Для TRT там есть число и размеры проходов, время prefill, задержка до первого токена, пиковые аллокации PyTorch и сравнение первого токена в A/B. Для гибрида отдельно записаны первое событие от TRT, первый токен llama.cpp, время handoff и число переиспользованных токенов. Сырые замеры и логи лежат в том же каталоге.
 
 ## Эксперименты с переносом KV
 

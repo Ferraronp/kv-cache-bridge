@@ -1,5 +1,6 @@
 """CPU-only checks for the resident experiment routes and benchmark controls."""
 from contextlib import contextmanager
+import json
 from pathlib import Path
 import sqlite3
 import sys
@@ -72,13 +73,15 @@ class ExperimentsTest(unittest.TestCase):
             output = Path(tmp)
             run = Run(Config(lengths=prefill_smoke.LENGTHS, decode_tokens=1), output, (8, 9))
             model = output / "model"
-            for chunked, budget in ((False, run.config.context), (True, 512)):
-                with self.subTest(chunked=chunked), patch.object(Run, "logged") as logged:
+            for mode in ("single-pass", "direct-kv", "chunked"):
+                chunked = mode == "chunked"
+                with self.subTest(mode=mode), patch.object(Run, "logged") as logged:
                     def fake_worker(name, args, **kwargs):
                         control = prefill_smoke.read_json(args[-1])
                         self.assertTrue(control["prefill_only"])
+                        self.assertEqual(control["prefill_mode"], mode)
                         self.assertEqual(control["chunked_prefill"], chunked)
-                        self.assertEqual(control["prefill_chunk_tokens"], budget)
+                        self.assertEqual(control["prefill_chunk_tokens"], 512 if chunked else run.config.context)
                         self.assertEqual([case["length"] for case in control["cases"]],
                                          [82, 512, 513] * 2)
                         self.assertEqual(control["warm_steps"], 0)
@@ -94,11 +97,37 @@ class ExperimentsTest(unittest.TestCase):
                         save_json(folder / "prefill_captures.json", captures)
 
                     logged.side_effect = fake_worker
-                    records = prefill_smoke.run_worker(run, {}, model, chunked=chunked)
+                    records = prefill_smoke.run_worker(run, {}, model, mode)
                     logged.assert_called_once()
                     summary = prefill_smoke.summarize(records)
                     self.assertEqual(summary[-1]["first_tokens"], [42, 42])
                     self.assertEqual(summary[-1]["prefill_wall_ms"], 1.5)
+
+    def test_short_hybrid_compares_three_pipelines_in_one_resident_pair(self):
+        with TemporaryDirectory() as tmp:
+            run = Run(Config(lengths=prefill_smoke.LENGTHS, decode_tokens=4), Path(tmp), (8, 9))
+            with (
+                patch.object(prefill_smoke, "reuse_models"),
+                patch.object(prefill_smoke, "reuse_cuda"),
+                patch.object(prefill_smoke, "probe", return_value=("gpu", {"fp16": {"status": "passed"}}, True)),
+                patch.object(prefill_smoke, "Vram"),
+                patch.object(prefill_smoke, "Suite") as suite_class,
+            ):
+                suite = suite_class.return_value
+
+                def fake_pair(*args):
+                    row = {"length": 513, "pipeline": "hybrid", "prompt_tokens_reused": 513,
+                           "prompt_tokens_recomputed": 0, "prefill_chunks": [{"start": 0, "stop": 513}]}
+                    path = run.output / "hybrid/measurements.jsonl"
+                    path.write_text(json.dumps(row) + "\n")
+
+                suite.pair.side_effect = fake_pair
+                report = prefill_smoke.run_hybrid(run, {}, run.output / "model", None, "direct-kv")
+                self.assertEqual(suite_class.call_args.args[1].tokens, 4)
+                self.assertEqual(suite.trt.call_args.kwargs["prefill_mode"], "direct-kv")
+                self.assertEqual(suite.context, 768)
+                self.assertEqual(report["rows"][0]["forward_chunks"], [513])
+                self.assertEqual(report["rows"][0]["prompt_tokens_recomputed"], 0)
 
     def test_routes_share_bytes_with_split_source_and_destination(self):
         n = 82

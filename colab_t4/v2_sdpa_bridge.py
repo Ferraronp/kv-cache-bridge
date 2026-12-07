@@ -81,7 +81,7 @@ def _sdpa_backend(nq):
     return SDPBackend.EFFICIENT_ATTENTION if nq > 1 else SDPBackend.MATH
 
 
-def v2_sdpa_forward(self, q, k, v, metadata, forward_args):
+def v2_sdpa_forward(self, q, k, v, metadata, forward_args, *, use_fresh_kv=False):
     """One-request at a time, page-correct functional replacement for VANILLA.
 
     - Uses actual V2 per-layer page tables, never assumes page IDs are uniform.
@@ -160,9 +160,15 @@ def v2_sdpa_forward(self, q, k, v, metadata, forward_args):
         # executed earlier and its current-token KV is already in this pool.
         total = past + nq
         first_key = max(0, past + 1 - window) if window is not None else 0
-        key, value = _read_pages(buffer.view(torch.uint8) if fp8 else buffer, ids, total, blk, index, start=first_key)
-        if fp8:
-            key, value = (x.view(buffer.dtype).to(part_q.dtype) for x in (key, value))
+        if use_fresh_kv and k is not None and not fp8 and past == 0 and nq > 1:
+            # The page writes above are still required for shared layers, decode
+            # and export. The current layer can attend to its own projected KV.
+            key, value = part_k, part_v
+        else:
+            key, value = _read_pages(buffer.view(torch.uint8) if fp8 else buffer, ids, total, blk, index,
+                                     start=first_key)
+            if fp8:
+                key, value = (x.view(buffer.dtype).to(part_q.dtype) for x in (key, value))
         if nq == 1 and not (torch.isfinite(key).all() and torch.isfinite(value).all()):
             raise RuntimeError(f"Layer {index}: nonfinite KV after page read")
         if key.dtype != part_q.dtype or value.dtype != part_q.dtype:
@@ -237,7 +243,7 @@ def probe_efficient(config, budget, record, *, prompt_lengths=None):
     record({"passed": True, "cases": cases})
 
 
-def install():
+def install(*, use_fresh_kv=False):
     """Monkeypatch only rc20 VANILLA metadata/forward before LLM is created."""
     import importlib.metadata
     from tensorrt_llm._torch.attention_backend.interface import AttentionMetadata, merge_attention_forward_args
@@ -261,7 +267,7 @@ def install():
         if metadata.kv_cache_manager is None:
             return previous_forward(self, q, k, v, metadata, forward_args=forward_args, **kwargs)
         args = merge_attention_forward_args(forward_args, kwargs)
-        return v2_sdpa_forward(self, q, k, v, metadata, args)
+        return v2_sdpa_forward(self, q, k, v, metadata, args, use_fresh_kv=use_fresh_kv)
     VanillaAttentionMetadata.prepare = patched_prepare
     VanillaAttention.forward = patched_forward
     vanilla._kv_bridge_sdpa_installed = True
@@ -272,6 +278,7 @@ if __name__ == '__main__':
     # CPU smoke for page-table geometry and causal/sliding math independent
     # of TensorRT-LLM; no CUDA requirement.
     import sys
+    from unittest.mock import patch
     from torch.nn.attention import SDPBackend
     _sdpa_backend = lambda nq: SDPBackend.MATH
     from types import SimpleNamespace
@@ -338,11 +345,17 @@ if __name__ == '__main__':
     expected = F.scaled_dot_product_attention(qp,kp,vp,attn_mask=allow[None,None],scale=1.0)
     expected = expected.squeeze(0).transpose(0,1).reshape(10,-1)
     torch.testing.assert_close(actual, expected, rtol=0.002, atol=0.002)
+    paged = m2.buffers[0].clone()
+    m2.buffers[0].zero_()
+    with patch.object(sys.modules[__name__], "_read_pages", side_effect=AssertionError("fresh KV re-read pages")):
+        direct = v2_sdpa_forward(mod, q0, k0, v0, meta, cfg, use_fresh_kv=True)
+    torch.testing.assert_close(direct, actual, rtol=0, atol=0)
+    torch.testing.assert_close(m2.buffers[0], paged, rtol=0, atol=0)
     # Shared layers must use the cached K/V without overwriting it.
     qb = q0 * 0.3
     with torch.no_grad():
         before=m2.buffers[0].clone()
-        shared=v2_sdpa_forward(mod,qb,None,None,meta,cfg)
+        shared=v2_sdpa_forward(mod,qb,None,None,meta,cfg,use_fresh_kv=True)
         torch.testing.assert_close(before,m2.buffers[0],rtol=0,atol=0)
     assert shared.shape==actual.shape
     # One-token decode into the same logical/physical pool.
@@ -351,7 +364,7 @@ if __name__ == '__main__':
     q1=torch.randn(1,4*8,dtype=torch.float16)
     k1=torch.randn(1,2*8,dtype=torch.float16)
     v1=torch.randn(1,2*8,dtype=torch.float16)
-    result=v2_sdpa_forward(mod,q1,k1,v1,meta,cfg)
+    result=v2_sdpa_forward(mod,q1,k1,v1,meta,cfg,use_fresh_kv=True)
     assert result.shape==(1,4*8)
     tk,tv=_read_pages(m2.buffers[0],m2.ids[0],11,4,0)
     torch.testing.assert_close(tk[-1],k1.reshape(2,8),rtol=0,atol=0)

@@ -1,32 +1,72 @@
-"""Run a short TRT-only prefill benchmark using the prepared Colab runtime."""
+"""Compare short TRT prefill variants and a resident hybrid on the prepared runtime."""
 import argparse
+import json
 from pathlib import Path
 from statistics import median
+from tempfile import TemporaryDirectory
 
-from .config import STATE_DIR, T512_CHUNK_TOKENS, Config, Run
-from .experiment_assets import reuse_trt, reuse_trt_checkpoint
+from .config import STATE_DIR, TRT_PREFILL_MODES, Config, Run, prefill_controls
+from .experiment_assets import probe, reuse_cuda, reuse_models, reuse_trt, reuse_trt_checkpoint
+from .experiments import WARM_IDS, Settings, Suite, Vram
 from .ipc_util import read_json
-from .resident_layout import prompt_ids
 
 LENGTHS = (82, 512, 513)
 REPEATS = 2
+VARIANTS = (*TRT_PREFILL_MODES, "hybrid")
+REPORT_KEYS = {"single-pass": "single_pass", "direct-kv": "direct_kv", "chunked": "chunked_512", "hybrid": "hybrid"}
 
 
-def run_worker(run, env, model, *, chunked):
+def run_worker(run, env, model, mode):
     cfg = run.config
-    name = "chunked" if chunked else "single-pass"
     cases = [{"id": f"{length}-{repeat}", "length": length, "repeat": repeat}
              for repeat in range(1, REPEATS + 1) for length in LENGTHS]
-    controls = run.json(f"{name}.json", {
-        "prefill_only": True, "chunked_prefill": chunked, "context": cfg.context,
-        "prefill_chunk_tokens": T512_CHUNK_TOKENS if chunked else cfg.context,
+    controls = run.json(f"{mode}.json", {
+        "prefill_only": True, "context": cfg.context, **prefill_controls(mode, cfg.context),
         "kv_pool_fraction": cfg.kv_pool_fraction, "warm_seed": cfg.warm_seed,
-        "warm_ids": prompt_ids(LENGTHS[0], 1), "warm_steps": 0, "cases": cases,
+        "warm_ids": WARM_IDS, "warm_steps": 0, "cases": cases,
     })
-    output = run.output / name
-    run.logged(name, [cfg.trt_python, "-u", "-m", "colab_t4.trt_batch", output, model, controls],
-               env=env, timeout=300)
+    output = run.output / mode
+    run.logged(mode, [cfg.trt_python, "-u", "-m", "colab_t4.trt_batch", output, model, controls],
+               env=env, timeout=cfg.trt_timeout)
     return read_json(output / "prefill_captures.json")
+
+
+def run_hybrid(run, env, model, gguf, mode):
+    if run.sm != (8, 9):
+        raise RuntimeError("The prepared resident CUDA adapter requires SM89")
+    output = run.output / "hybrid"
+    output.mkdir()
+    config = run.config
+    hybrid_run = Run(config, output, run.sm)
+    models = reuse_models(hybrid_run, model, gguf)
+    cuda = reuse_cuda(hybrid_run, env)
+    uuid, support, fp8_supported = probe(hybrid_run, cuda, ("fp16",))
+    if support["fp16"]["status"] != "passed":
+        raise RuntimeError("The llama.cpp FP16 CUDA preflight failed. See the hybrid logs.")
+    settings = Settings(groups=("pipelines",), lengths=LENGTHS, sources=("fp16",), targets=("fp16",),
+                        routes=("direct",), repeats=1, tokens=4, stress_transfers=1, extended=False,
+                        retain_diagnostics=False, architecture_all_formats=False, numerics_lengths=(513,))
+    context = config.context
+    with Vram() as vram, TemporaryDirectory(prefix="kv-prefill-hybrid-") as work:
+        suite = Suite(hybrid_run, settings, models, cuda, env, uuid, support, vram, fp8_supported)
+        suite.context = context
+        tmp = Path(work)
+        with suite.trt(tmp, "fp16", context, LENGTHS, mode, prefill_mode=mode) as trt:
+            with suite.llama(tmp, "fp16", context, "fp16", trt) as llama:
+                suite.pair(trt, llama, tmp, LENGTHS, "fp16", "fp16", {}, False)
+    records = (output / "measurements.jsonl").read_text().splitlines()
+    return {"trt_prefill_mode": mode, "measurements": str(output / "measurements.jsonl"),
+            "rows": [hybrid_summary(json.loads(line)) for line in records]}
+
+
+def hybrid_summary(row):
+    fields = ("length", "pipeline", "ttft_ms", "prefill_ms", "generation_total_ms",
+              "first_llama_after_submit_ms", "handoff_wall_ms", "prompt_tokens_reused",
+              "prompt_tokens_recomputed")
+    summary = {name: row[name] for name in fields if name in row}
+    if row.get("prefill_chunks") is not None:
+        summary["forward_chunks"] = [c["stop"] - c["start"] for c in row["prefill_chunks"]]
+    return summary
 
 
 def summarize(records):
@@ -48,30 +88,54 @@ def summarize(records):
     return rows
 
 
+def compare_prefill(candidate, baseline):
+    return [{
+        "length": current["length"],
+        "prefill_wall_speedup": old["prefill_wall_ms"] / current["prefill_wall_ms"],
+        "first_tokens_match": old["first_tokens"] == current["first_tokens"],
+    } for current, old in zip(candidate, baseline, strict=True)]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--variants", default="single-pass",
+                        help=f"Comma-separated subset of {','.join(VARIANTS)}, or all")
     parser.add_argument("--compare-chunked", action="store_true", help="Run the 512-token baseline too")
+    parser.add_argument("--hybrid-prefill", choices=TRT_PREFILL_MODES, default="direct-kv")
     parser.add_argument("--trt-model", type=Path, help="Path to a cached text-only W8A16 checkpoint")
+    parser.add_argument("--gguf", type=Path, help="Path to a cached GGUF for the hybrid variant")
     parser.add_argument("--output-root", type=Path, default=STATE_DIR / "prefill-smoke")
     args = parser.parse_args()
-    run = Run.start(Config(lengths=LENGTHS, repeats=REPEATS, decode_tokens=1, output_root=args.output_root))
+    variants = VARIANTS if args.variants == "all" else tuple(item.strip() for item in args.variants.split(","))
+    if set(variants) - set(VARIANTS) or len(set(variants)) != len(variants):
+        parser.error(f"Choose unique variants from {', '.join(VARIANTS)}, or all")
+    if args.compare_chunked and "chunked" not in variants:
+        variants += ("chunked",)
+    run = Run.start(Config(lengths=LENGTHS, repeats=REPEATS, decode_tokens=4, warm_tokens=1,
+                           trt_timeout=300, llama_timeout=180, output_root=args.output_root))
     model = reuse_trt_checkpoint(run, args.trt_model)
     env = reuse_trt(run)
 
-    fast = summarize(run_worker(run, env, model, chunked=False))
-    report = {"single_pass": fast}
-    summary = run.json("summary.json", report)
-    if args.compare_chunked:
-        baseline = summarize(run_worker(run, env, model, chunked=True))
-        report["chunked_512"] = baseline
-        report["comparison"] = [{
-            "length": current["length"],
-            "prefill_wall_speedup": old["prefill_wall_ms"] / current["prefill_wall_ms"],
-            "first_tokens_match": old["first_tokens"] == current["first_tokens"],
-        } for current, old in zip(fast, baseline, strict=True)]
+    report = {}
+    failures = {}
+    for variant in variants:
+        try:
+            report[REPORT_KEYS[variant]] = (run_hybrid(run, env, model, args.gguf, args.hybrid_prefill)
+                                            if variant == "hybrid" else
+                                            summarize(run_worker(run, env, model, variant)))
+        except Exception as exc:
+            failures[variant] = str(exc)
+            report["errors"] = failures
+            print(f"{variant} failed: {exc}", flush=True)
         run.json("summary.json", report)
+    if "single_pass" in report and "chunked_512" in report:
+        report["comparison"] = compare_prefill(report["single_pass"], report["chunked_512"])
+    if "direct_kv" in report and "single_pass" in report:
+        report["direct_kv_comparison"] = compare_prefill(report["direct_kv"], report["single_pass"])
+    summary = run.json("summary.json", report)
     print(f"Summary: {summary}", flush=True)
+    return 2 if failures else 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

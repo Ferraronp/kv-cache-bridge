@@ -9,7 +9,7 @@ import sys
 import time
 import traceback
 
-from .config import SUPPORTED_SMS, T512_ATTENTION, T512_CHUNK_TOKENS, T512_CONTEXT
+from .config import SUPPORTED_SMS, T512_ATTENTION, T512_CONTEXT, prefill_controls
 from .kv_layout import GLOBAL, KINDS, SWA_WINDOW, export_layout, page_spans, position_start, row_bytes, save_json
 from .support.patch_ple import TAG as PLE_TAG
 
@@ -21,7 +21,9 @@ resident = cfg.get("resident", False)
 experiment = cfg.get("experiment", False)
 prefill_only = cfg.get("prefill_only", False)
 context = cfg.get("context", T512_CONTEXT) if experiment or prefill_only else T512_CONTEXT
-chunked_prefill = cfg.get("chunked_prefill", True) if prefill_only else True
+mode = cfg.get("prefill_mode", "chunked" if cfg.get("chunked_prefill", True) else "single-pass")
+controls = prefill_controls(mode, context)
+chunked_prefill = controls["chunked_prefill"]
 prefill_budget = cfg["prefill_chunk_tokens"]
 source_format = cfg.get("source_format", "fp16")
 if source_format not in {"fp16", "fp8"} or (source_format == "fp8" and not resident):
@@ -35,7 +37,7 @@ os.environ.update(TLLM_WORKER_USE_SINGLE_PROCESS="1", TRTLLM_SKIP_KV_CACHE_ESTIM
 status = {
     "stage": "begin", "backend": "VANILLA", "profile": "sm86-sm89", "model_dir": model_dir,
     "kv_cache_dtype": source_format, "fp8_scale": 1.0 if source_format == "fp8" else None, "attention_implementation": T512_ATTENTION,
-    "max_num_tokens": prefill_budget, "context": context, "chunked_prefill": chunked_prefill,
+    "max_num_tokens": prefill_budget, "context": context, "chunked_prefill": chunked_prefill, "prefill_mode": mode,
     "cache_prefill_masks": True, "skip_multitoken_finite_check": True,
     "single_token_attention": "Math SDPA", "rmsnorm": "fused Triton FP16", "gelu": "PyTorch tanh",
 }
@@ -101,8 +103,9 @@ try:
     from .resident_layout import SOURCE_TYPES, open_receive_plan, plan_page_writes, prompt_ids
     from .experiment_transfer import destination_hash, transfer
 
-    expected_budget = T512_CHUNK_TOKENS if chunked_prefill else context
-    if prefill_budget != expected_budget or any(case["length"] + 1 > context for case in cfg["cases"]):
+    if prefill_budget != controls["prefill_chunk_tokens"] or any(
+        case["length"] + 1 > context for case in cfg["cases"]
+    ):
         raise RuntimeError("The TRT request plan does not fit the T512 context or chunk budget")
     if prefill_only and (resident or experiment):
         raise ValueError("Standalone prefill cannot share a worker with the resident experiments")
@@ -141,13 +144,13 @@ try:
     # Use the same Torch RMSNorm reference as T512 for the probe and
     # ineligible calls. The eligible path below runs the fused Triton kernel.
     sys.modules[gm.RMSNorm.__module__].IS_FLASHINFER_AVAILABLE = False
-    bridge.install()
+    bridge.install(use_fresh_kv=mode == "direct-kv")
     raw = json.loads((Path(model_dir) / "config.json").read_text())
     text_config = raw.get("text_config") or raw
     norm = FusedRMSNorm(gm, text_config)
     status["stage"] = "kernel_probes"
     write("run_status.json", status)
-    prompt_lengths = sorted({case["length"] for case in cfg["cases"]}) if prefill_only else None
+    prompt_lengths = sorted({case["length"] for case in cfg["cases"]}) if context < T512_CONTEXT else None
     bridge.probe_efficient(text_config, prefill_budget, lambda result: write("efficient_probe.json", result),
                            prompt_lengths=prompt_lengths)
     norm.probe(lambda result: write("rmsnorm_probe.json", result))
@@ -382,7 +385,7 @@ try:
     def prefill(case, destination):
         global active
         ids = prompt_ids(case["length"], case.get("variant", 0))
-        record = {**case, "prompt_ids": ids, "processed": 0, "prefill_chunks": []}
+        record = {**case, "prompt_ids": ids, "processed": 0, "prefill_chunks": [], "prefill_mode": mode}
         active = (case, ids, destination, record)
         progress(case, "generate_submitted", processed=0)
         before = time.perf_counter()

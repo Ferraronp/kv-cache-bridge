@@ -19,7 +19,16 @@ TRT_VERSION = "1.3.0rc20"
 T512_CONTEXT = 4352
 T512_CHUNK_TOKENS = 512
 T512_ATTENTION = "VANILLA / Efficient SDPA (SM86/SM89)"
+TRT_PREFILL_MODES = ("chunked", "single-pass", "direct-kv")
 LLAMA_COMMIT = "9125a2ebe8e5a38f0f4232170c134a29ed730b66"
+
+
+def prefill_controls(mode, context):
+    if mode not in TRT_PREFILL_MODES:
+        raise ValueError(f"Choose a TRT prefill mode from {TRT_PREFILL_MODES}")
+    chunked = mode == "chunked"
+    return {"prefill_mode": mode, "chunked_prefill": chunked,
+            "prefill_chunk_tokens": T512_CHUNK_TOKENS if chunked else context}
 
 
 @dataclass(frozen=True)

@@ -20,7 +20,7 @@ import traceback
 import zipfile
 
 from .bench_layout import make_control, token_file
-from .config import Config, Run, T512_CONTEXT
+from .config import Config, Run, T512_CONTEXT, prefill_controls
 from .experiment_assets import probe, reuse_cuda, reuse_models, reuse_trt
 from .experiment_diagnostics import compare_snapshots
 from .experiment_transfer import ROUTES
@@ -186,7 +186,7 @@ class Suite:
         print(f"failed {where}: {type(error).__name__}: {message}", flush=True)
 
     @contextmanager
-    def trt(self, tmp, source, context, lengths, label):
+    def trt(self, tmp, source, context, lengths, label, *, prefill_mode="chunked"):
         cfg = self.run.config
         path = tmp / "trt.json"
         out = self.run.output / f"trt-{label}"
@@ -196,7 +196,7 @@ class Suite:
                          "warm_seed": cfg.warm_seed, "warm_ids": WARM_IDS, "warm_steps": cfg.warm_tokens,
                          "trace_progress": self.s.trt_progress,
                          "kv_pool_tokens": self.s.kv_pool_tokens,
-                         "kv_pool_fraction": cfg.kv_pool_fraction, "prefill_chunk_tokens": cfg.prefill_chunk_tokens})
+                         "kv_pool_fraction": cfg.kv_pool_fraction, **prefill_controls(prefill_mode, context)})
         args = [cfg.trt_python, "-u", "-m", "colab_t4.trt_batch", out, self.models.trt, path]
         with llama_worker(args, out.with_suffix(".log"), cfg.trt_timeout, env=self.env,
                           request_timeout=self.s.trt_request_timeout) as worker:
@@ -276,6 +276,8 @@ class Suite:
                "pipeline": "hybrid", "residency": "both", "prompt_ids": ctrl["prompt_ids"], "output_tokens": tokens,
                "prefill_ms": prefill, "prefill_cuda_ms": rec["prefill_cuda_event_ms"],
                "prefill_tokens_s": rate(n, prefill), "prefill_chunks": rec["prefill_chunks"],
+               "prefill_mode": rec["prefill_mode"], "prompt_tokens_reused": decode["prompt_tokens_reused"],
+               "prompt_tokens_recomputed": decode["prompt_tokens_recomputed"],
                "ttft_ms": milliseconds(start, first), "trt_engine_ttft_ms": rec["request_first_token_wall_ms"],
                "first_llama_after_handoff_ms": milliseconds(placed, post) if post is not None else None,
                "first_llama_after_submit_ms": milliseconds(start, post) if post is not None else None,
@@ -312,7 +314,9 @@ class Suite:
         self.append({**case, **self.vram.peak(start, end), "status": "passed", "context": self.context,
                      "pipeline": engine, "residency": residency, "prompt_ids": ctrl["prompt_ids"],
                      "prefill_ms": prefill, "prefill_tokens_s": rate(n, prefill),
-                     "prefill_cuda_ms": metrics.get("prefill_cuda_event_ms"), "ttft_ms": milliseconds(start, first),
+                     "prefill_cuda_ms": metrics.get("prefill_cuda_event_ms"),
+                     "prefill_chunks": metrics.get("prefill_chunks"), "prefill_mode": metrics.get("prefill_mode"),
+                     "ttft_ms": milliseconds(start, first),
                      "engine_ttft_ms": metrics["request_first_token_wall_ms"] if trt else metrics["engine_ttft_ms"],
                      "decode_ms": milliseconds(first, end), "decode_tokens_s": rate(self.s.tokens - 1, milliseconds(first, end)),
                      "decode_engine_ms": dec, "decode_engine_tokens_s": rate(self.s.tokens - 1, dec),
