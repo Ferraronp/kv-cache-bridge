@@ -1,5 +1,6 @@
 """Measure batched TRT/llama.cpp and direct resident FP16 KV handoff on L4."""
 import argparse
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -30,13 +31,14 @@ def workloads(size):
         yield "mixed", tuple(MIXED_LENGTHS[i % len(MIXED_LENGTHS)] for i in range(size))
 
 
-def configure_case(directory, lengths, variant, steps):
-    prompts = batch_prompts(lengths, variant)
-    (directory / "batch.size").write_text(f"{len(prompts)}\n")
+def configure_case(directory, lengths, variant, steps, *, llama_slots=True):
     save_json(directory / "batch_case.json", {"lengths": lengths, "variant": variant, "steps": steps})
-    for slot in range(len(prompts)):
-        (directory / f"slot-{slot}").mkdir(exist_ok=True)
-    write_slots(directory, prompts, [0] * len(prompts))
+    if llama_slots:
+        prompts = batch_prompts(lengths, variant)
+        (directory / "batch.size").write_text(f"{len(prompts)}\n")
+        for slot in range(len(prompts)):
+            (directory / f"slot-{slot}").mkdir(exist_ok=True)
+        write_slots(directory, prompts, [0] * len(prompts))
 
 
 def write_slots(directory, prompts, seeds):
@@ -51,6 +53,19 @@ def check_output(row, lengths, steps):
     tokens = row["output_tokens"]
     if len(tokens) != len(lengths) or any(len(output) != steps for output in tokens):
         raise RuntimeError("Engine output did not cover every sequence and decode step")
+
+
+def check_trt_batch(row):
+    size = row["batch_size"]
+    if row["pipeline"] == "llama" or size == 1:
+        return
+    if (row["queue_arrivals"] != size or row["first_context_batch"] != size
+            or (row["pipeline"] == "trt" and row["workload"] != "mixed" and row["max_decode_batch"] != size)):
+        raise RuntimeError(
+            f"TRT batch {size} was split ({row['workload']}, {row['pipeline']}): "
+            f"queue={row['queue_arrivals']}, first prefill={row['first_context_batch']}, "
+            f"peak decode={row['max_decode_batch']}, KV pool={row['kv_pool']}"
+        )
 
 
 def timed_pipeline(pipeline, trt, llama, directory, lengths, steps, vram):
@@ -84,6 +99,7 @@ def timed_pipeline(pipeline, trt, llama, directory, lengths, steps, vram):
             raise RuntimeError("Hybrid batch did not restore all the expected KV slots or seeds")
         row = {**target, "prefill_ms": source["prefill_ms"], "prefill_cuda_ms": source["prefill_cuda_ms"],
                "max_context_batch": source["max_context_batch"], "prefill_forwards": source["prefill_forwards"],
+               **{key: source[key] for key in ("first_context_batch", "queue_arrivals", "kv_pool") if key in source},
                "trt_first_tokens_ms": source["first_tokens_ms"], "context_ready_ms": source["context_ready_ms"],
                "first_llama_tokens_after_submit_ms": [decode_submit_ms + value for value in target["first_tokens_ms"]],
                "plan_ms": float(plan_ms), "ipc_map_ms": source["ipc_map_ms"], "transfers": source["transfers"],
@@ -97,41 +113,66 @@ def timed_pipeline(pipeline, trt, llama, directory, lengths, steps, vram):
             "requests_s": len(lengths) * 1000 / elapsed}
 
 
-def run_size(run, models, cuda, env, uuid, size, steps, vram, append):
+def run_size(run, model, env, size, steps, vram, append, *, hybrid=None):
     cfg = run.config
+    native_only = hybrid is None
     with TemporaryDirectory(prefix=f"kv-batch-{size}-") as work:
         directory = Path(work)
-        trt_config = run.json(f"batch-{size}-trt.json", {
+        config = {
             "resident": True, "experiment": True, "source_format": "fp16",
+            "native_batch_only": native_only,
             "batch_size": size, "context": cfg.context, "control": directory.as_posix(),
-            "prefill_chunk_tokens": T512_CHUNK_TOKENS * size, "cases": [{"length": n} for n in (*FIXED_LENGTHS, *MIXED_LENGTHS)],
-            "bridge": str(cuda.bridge), "uuid": uuid, "cubin": str(cuda.cubin),
+            "prefill_chunk_tokens": T512_CHUNK_TOKENS * size,
+            "cases": [{"length": n} for n in (cfg.lengths if native_only else (*FIXED_LENGTHS, *MIXED_LENGTHS))],
             "warm_seed": cfg.warm_seed, "warm_ids": WARM_IDS, "warm_steps": 0, "kv_pool_fraction": cfg.kv_pool_fraction,
-        })
+        }
+        if native_only:
+            trt_env = env
+            print(f"Batch {size}: loading TRT", flush=True)
+        else:
+            models, cuda, uuid = hybrid
+            config.update(bridge=str(cuda.bridge), uuid=uuid, cubin=str(cuda.cubin))
+            trt_env = dict(env, LD_LIBRARY_PATH=os.pathsep.join([*cuda.library_dirs, env["LD_LIBRARY_PATH"]]))
+            print(f"Batch {size}: loading TRT and llama.cpp", flush=True)
+        trt_config = run.json(f"batch-{size}-trt.json", config)
         trt_cmd = [cfg.trt_python, "-u", "-m", "colab_t4.trt_batch",
-                   run.output / f"batch-{size}-trt", models.trt, trt_config]
-        llama_cmd = [cuda.runner, models.gguf, directory, "-", uuid, cfg.context, *FP16,
-                     steps, 1, cfg.warm_seed, 0, cuda.cubin, size]
-        trt_env = dict(env, LD_LIBRARY_PATH=os.pathsep.join([*cuda.library_dirs, env["LD_LIBRARY_PATH"]]))
-        print(f"Batch {size}: loading TRT and llama.cpp", flush=True)
+                   run.output / f"batch-{size}-trt", model, trt_config]
         with llama_worker(trt_cmd, run.output / f"batch-{size}-trt.log", cfg.trt_timeout,
                           env=trt_env, request_timeout=300) as trt:
             trt("READY")
-            with llama_worker(llama_cmd, run.output / f"batch-{size}-llama.log", cfg.llama_timeout,
-                              env=cuda.env, on_error=trt.stop, request_timeout=300) as llama:
-                llama("READY")
-                configure_case(directory, (82,) * size, 0, 2)
+            target = nullcontext()
+            if not native_only:
+                llama_cmd = [cuda.runner, models.gguf, directory, "-", uuid, cfg.context, *FP16,
+                             steps, 1, cfg.warm_seed, 0, cuda.cubin, size]
+                target = llama_worker(llama_cmd, run.output / f"batch-{size}-llama.log", cfg.llama_timeout,
+                                      env=cuda.env, on_error=trt.stop, request_timeout=300)
+            with target as llama:
+                configure_case(directory, (82,) * size, 0, 2, llama_slots=not native_only)
                 trt("BATCH_DONE", "BATCH_NATIVE")
-                llama("BATCH_DONE", "BATCH_NATIVE")
-                for label, lengths in workloads(size):
+                if llama is not None:
+                    llama("READY")
+                    llama("BATCH_DONE", "BATCH_NATIVE")
+                cases = [(str(n), (n,) * size) for n in cfg.lengths] if native_only else workloads(size)
+                pipelines = ("trt",) if native_only else PIPELINES
+                for label, lengths in cases:
                     for repeat in range(cfg.repeats):
-                        configure_case(directory, lengths, repeat * size, steps)
-                        order = PIPELINES if repeat % 2 == 0 else tuple(reversed(PIPELINES))
+                        configure_case(directory, lengths, repeat * size, steps, llama_slots=not native_only)
+                        order = pipelines if repeat % 2 == 0 else tuple(reversed(pipelines))
                         for pipeline in order:
                             print(f"Batch {size}, {label}, {pipeline}, repeat {repeat + 1}", flush=True)
                             row = timed_pipeline(pipeline, trt, llama, directory, lengths, steps, vram)
-                            append({**row, "batch_size": size, "lengths": lengths, "workload": label,
-                                    "repeat": repeat + 1, "generation_steps": steps})
+                            row.update(batch_size=size, lengths=lengths, workload=label,
+                                       repeat=repeat + 1, generation_steps=steps)
+                            row["batch_verified"] = False
+                            try:
+                                check_trt_batch(row)
+                                row["batch_verified"] = True
+                            finally:
+                                append(row)
+                            if pipeline != "llama":
+                                print(f"  TRT queued={row['queue_arrivals']}, first prefill={row['first_context_batch']}, "
+                                      f"peak prefill={row['max_context_batch']}, {pipeline} peak decode={row['max_decode_batch']}",
+                                      flush=True)
 
 
 def summarize(rows):
@@ -148,8 +189,10 @@ def summarize(rows):
             if metric in samples[0]:
                 values = [max(row[metric]) if isinstance(row[metric], list) else row[metric] for row in samples]
                 result[metric] = median(values)
-        for metric in ("max_context_batch", "max_decode_batch"):
-            result[metric] = [row[metric] for row in samples]
+        for metric in ("max_context_batch", "max_decode_batch", "first_context_batch", "queue_arrivals",
+                       "kv_pool", "batch_verified"):
+            if metric in samples[0]:
+                result[metric] = [row[metric] for row in samples]
         report.append(result)
     return report
 
@@ -157,6 +200,8 @@ def summarize(rows):
 def comparisons(summary):
     by_case = {}
     for row in summary:
+        if not all(row.get("batch_verified", ())):
+            continue
         by_case.setdefault((row["batch_size"], row["workload"]), {})[row["pipeline"]] = row
     results = []
     for (size, workload), pipelines in by_case.items():
@@ -182,6 +227,8 @@ def main():
     parser.add_argument("--prepare-missing", action="store_true")
     parser.add_argument("--trt-model", type=Path)
     parser.add_argument("--gguf", type=Path)
+    parser.add_argument("--trt-only", action="store_true", help="Check homogeneous 1024-token batches on TRT alone")
+    parser.add_argument("--kv-pool-fraction", type=float, default=0.25)
     args = parser.parse_args()
     try:
         sizes = tuple(map(int, args.batch_sizes.split(",")))
@@ -190,16 +237,22 @@ def main():
     if (not sizes or len(sizes) != len(set(sizes)) or set(sizes) - set(BATCH_SIZES)
             or not 2 <= args.tokens <= 128 or args.repeats < 1):
         parser.error("Choose distinct sizes from 1,2,4,8, 2–128 output tokens, and at least one repeat")
-    config = Config(lengths=FIXED_LENGTHS, repeats=args.repeats, decode_tokens=args.tokens, warm_tokens=1,
+    if not 0 < args.kv_pool_fraction < 1:
+        parser.error("KV pool fraction must be between 0 and 1")
+    config = Config(lengths=(1024,) if args.trt_only else FIXED_LENGTHS, repeats=args.repeats,
+                    decode_tokens=args.tokens, warm_tokens=1, kv_pool_fraction=args.kv_pool_fraction,
                     output_root=STATE_DIR / "batch-bench", trt_timeout=600, llama_timeout=300)
     run = Run.start(config)
     if run.sm != (8, 9):
         raise RuntimeError("The resident batch benchmark requires SM89")
     model, env = trt_assets(run, args.trt_model, prepare_missing=args.prepare_missing)
-    models, cuda = hybrid_assets(run, env, model, args.gguf, prepare_missing=args.prepare_missing)
-    uuid, support, _ = probe(run, cuda, ("fp16",))
-    if support["fp16"]["status"] != "passed":
-        raise RuntimeError("The llama.cpp FP16 CUDA preflight failed")
+    hybrid = None
+    if not args.trt_only:
+        models, cuda = hybrid_assets(run, env, model, args.gguf, prepare_missing=args.prepare_missing)
+        uuid, support, _ = probe(run, cuda, ("fp16",))
+        if support["fp16"]["status"] != "passed":
+            raise RuntimeError("The llama.cpp FP16 CUDA preflight failed")
+        hybrid = models, cuda, uuid
     rows, errors = [], {}
     log = run.output / "measurements.jsonl"
 
@@ -211,12 +264,13 @@ def main():
     with Vram() as vram:
         for size in sizes:
             try:
-                run_size(run, models, cuda, env, uuid, size, args.tokens, vram, append)
+                run_size(run, model, env, size, args.tokens, vram, append, hybrid=hybrid)
             except Exception as exc:
                 errors[str(size)] = str(exc)
                 print(f"Batch {size} failed: {exc}", flush=True)
             summary = summarize(rows)
-            run.json("summary.json", {"batch_sizes": sizes, "rows": summary,
+            run.json("summary.json", {"batch_sizes": sizes, "trt_only": args.trt_only,
+                                      "kv_pool_fraction": args.kv_pool_fraction, "rows": summary,
                                       "comparison": comparisons(summary), "errors": errors})
     print(f"Summary: {run.output / 'summary.json'}", flush=True)
     return 2 if errors else 0

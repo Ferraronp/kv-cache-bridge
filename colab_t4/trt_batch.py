@@ -1,4 +1,5 @@
 """Measure TensorRT-LLM prefill and optionally export live KV pages."""
+from datetime import timedelta
 import hashlib
 import inspect
 import json
@@ -23,6 +24,8 @@ resident = cfg.get("resident", False)
 experiment = cfg.get("experiment", False)
 batch_mode = "batch_size" in cfg
 batch_size = cfg.get("batch_size", 1)
+native_batch_only = cfg.get("native_batch_only", False)
+active_batch = None
 prefill_only = cfg.get("prefill_only", False)
 ple_device = cfg.get("ple_device", "cpu")
 profile_prefill = cfg.get("profile_prefill", False)
@@ -117,6 +120,8 @@ try:
     if batch_mode and not (resident and experiment and chunked_prefill and source_format == "fp16"
                            and batch_size in BATCH_SIZES):
         raise ValueError("Batch mode requires the resident chunked FP16 experiment")
+    if native_batch_only and not batch_mode:
+        raise ValueError("Native batch only requires batch mode")
     if prefill_budget != controls["prefill_chunk_tokens"] * batch_size or any(
         case["length"] + 1 > context for case in cfg["cases"]
     ):
@@ -195,10 +200,46 @@ try:
           model_dir, flush=True)
     t0 = time.perf_counter()
     source_dtype = torch.float8_e4m3fn if source_format == "fp8" else torch.float16
-    scheduler = {
-        "scheduler_config": SchedulerConfig(context_chunking_policy="EQUAL_PROGRESS"),
-        "batch_wait_timeout_ms": 25 if batch_size > 1 else 0,
-    } if batch_mode else {}
+    scheduler = {}
+    if batch_mode:
+        from tensorrt_llm._torch.pyexecutor.executor_request_queue import ExecutorRequestQueue
+        from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
+
+        init_scheduler = KVCacheV2Scheduler.__init__
+        fetch_requests = ExecutorRequestQueue.get_from_request_queue
+
+        def init_batch_scheduler(self, *args, **kwargs):
+            init_scheduler(self, *args, **kwargs)
+            if not self.chunking_enabled or T512_CHUNK_TOKENS % self.chunk_unit_size:
+                raise RuntimeError("The TRT V2 scheduler cannot use 512-token chunks")
+            # V2 consumes the remaining token budget FCFS. Limit each request
+            # independently so there is room for every sequence in the batch.
+            self.max_context_length = T512_CHUNK_TOKENS
+
+        def fetch_batch(self, timeout=None):
+            requests = fetch_requests(self, timeout)
+            current = active_batch
+            if requests and current is not None:
+                tracker = current[0]
+                if tracker.queue_arrivals is None:
+                    # Only wait while assembling the initial benchmark cohort.
+                    # The global timeout also waits on empty decode iterations.
+                    deadline = time.monotonic() + 5
+                    while len(requests) < len(tracker.prompts):
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        requests.extend(fetch_requests(self, timedelta(seconds=remaining)))
+                    tracker.queue_arrivals = len(requests)
+            return requests
+
+        KVCacheV2Scheduler.__init__ = init_batch_scheduler
+        ExecutorRequestQueue.get_from_request_queue = fetch_batch
+        scheduler = {
+            "scheduler_config": SchedulerConfig(capacity_scheduler_policy="MAX_UTILIZATION"),
+            "batch_wait_timeout_ms": 0,
+        }
+        status["max_context_tokens_per_request"] = T512_CHUNK_TOKENS
     llm = LLM(
         model=model_dir, backend="pytorch", dtype="float16", tensor_parallel_size=1,
         max_batch_size=batch_size, max_seq_len=context, max_num_tokens=prefill_budget,
@@ -221,7 +262,7 @@ try:
     print("Model loaded in", status["load_s"], "s", flush=True)
 
     from .kv_device import Device
-    if not prefill_only:
+    if not prefill_only and not native_batch_only:
         dev = Device(cfg["bridge"])
         if dev.uuid != cfg["uuid"]:
             raise RuntimeError("TRT-LLM selected the wrong CUDA device")
@@ -376,8 +417,6 @@ try:
 
 
     active = None
-    active_batch = None
-
     def timed_batch_forward(self, *args, **kwargs):
         if active_batch is None:
             return original_forward(self, *args, **kwargs)
@@ -397,6 +436,15 @@ try:
         ids = kwargs.get("input_ids", args[1] if len(args) > 1 else None)
         positions = kwargs.get("position_ids", args[2] if len(args) > 2 else None)
         lengths = [int(n) for n in meta.seq_lens[:contexts]]
+        if max(lengths) > T512_CHUNK_TOKENS:
+            raise RuntimeError(f"TRT V2 exceeded the per-request chunk limit: {lengths}")
+        if not tracker.forwards:
+            manager = meta.kv_cache_manager
+            pool = manager.get_kv_cache_stats()
+            tracker.kv_pool = {"max_blocks": int(pool.max_num_blocks),
+                               "free_blocks": int(pool.free_num_blocks),
+                               "tokens_per_block": int(pool.tokens_per_block),
+                               "allocated_bytes": int(pool.allocated_bytes)}
         token_count = sum(lengths)
         start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
         if not tracker.forwards:
@@ -625,6 +673,8 @@ try:
                         raise ValueError(f"Unknown resident batch command: {command}")
                     case = json.loads((control / "batch_case.json").read_text())
                     if command == "BATCH_PREFILL":
+                        if native_batch_only:
+                            raise ValueError("KV transfer requires the resident llama.cpp worker")
                         paths = [(control / f"slot-{slot}" / "receive.bin", n)
                                  for slot, n in enumerate(case["lengths"])]
                         start = time.perf_counter()

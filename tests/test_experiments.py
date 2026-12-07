@@ -87,6 +87,14 @@ class ExperimentsTest(unittest.TestCase):
         self.assertEqual(tracker.report()["prefill_cuda_ms"], 7.0)
         self.assertEqual(len({tuple(ids[:64]) for ids in batch_prompts((82,) * 8, 8)}), 8)
 
+    def test_batch_check_rejects_serial_context_and_decode(self):
+        result = {"batch_size": 4, "pipeline": "trt", "workload": "1024",
+                  "queue_arrivals": 4, "first_context_batch": 4, "max_decode_batch": 4, "kv_pool": {}}
+        batch_bench.check_trt_batch(result)
+        for field in ("queue_arrivals", "first_context_batch", "max_decode_batch"):
+            with self.subTest(field=field), self.assertRaisesRegex(RuntimeError, "TRT batch 4 was split"):
+                batch_bench.check_trt_batch({**result, field: 1})
+
     def test_batch_control_carries_all_llama_stream_headers(self):
         with TemporaryDirectory() as tmp:
             directory = Path(tmp)

@@ -20,6 +20,8 @@ class BatchTracker:
         self.forwards = []
         self.max_decode_batch = 0
         self.first_context_ms = 0.0
+        self.queue_arrivals = None
+        self.kv_pool = None
 
     def observe_context(self, request_ids, lengths, tokens, positions, elapsed_ms, ready_ms):
         if len(request_ids) != len(lengths) or len(tokens) != len(positions) or sum(lengths) != len(tokens):
@@ -60,7 +62,10 @@ class BatchTracker:
             "submit_to_prefill_done_ms": last_context_ms,
             "prefill_cuda_ms": sum(frame["cuda_ms"] for frame in self.forwards),
             "max_context_batch": max(frame["context_requests"] for frame in self.forwards),
+            "first_context_batch": self.forwards[0]["context_requests"],
             "max_decode_batch": self.max_decode_batch,
+            "queue_arrivals": self.queue_arrivals,
+            "kv_pool": self.kv_pool,
             "context_ready_ms": [self.completions[slot] for slot in range(len(self.prompts))],
             "prefill_forwards": self.forwards,
         }
