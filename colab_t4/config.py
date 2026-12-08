@@ -13,6 +13,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SUPPORT = Path(__file__).resolve().parent / "support"
 COLAB_MY_DRIVE = Path("/content/drive/MyDrive")
 DEFAULT_BUILDS_ROOT = COLAB_MY_DRIVE / "Colab Notebooks/data/trtllm"
+STATE_DIR = Path(os.environ.get("KV_BRIDGE_STATE", "/content/kv-cache-bridge-state"))
+SUPPORTED_SMS = {(7, 5), (8, 6), (8, 9)}
 SHORT_LENGTHS = (82, 128, 256, 512)
 LONG_LENGTHS = (*SHORT_LENGTHS, 1024, 2048, 4096)
 TRT_COMMIT = "c25c23f71786bad54d192893d696ce8043426eca"
@@ -20,7 +22,16 @@ TRT_VERSION = "1.3.0rc20"
 T512_CONTEXT = 4352
 T512_CHUNK_TOKENS = 512
 T512_ATTENTION = "VANILLA / Efficient SDPA (T512)"
+TRT_PREFILL_MODES = ("chunked", "single-pass", "direct-kv")
 LLAMA_COMMIT = "9125a2ebe8e5a38f0f4232170c134a29ed730b66"
+
+
+def prefill_controls(mode, context):
+    if mode not in TRT_PREFILL_MODES:
+        raise ValueError(f"Choose a TRT prefill mode from {TRT_PREFILL_MODES}")
+    chunked = mode == "chunked"
+    return {"prefill_mode": mode, "chunked_prefill": chunked,
+            "prefill_chunk_tokens": T512_CHUNK_TOKENS if chunked else context}
 
 
 @dataclass(frozen=True)
@@ -78,6 +89,7 @@ class Config:
 class Run:
     config: Config
     output: Path
+    sm: tuple[int, int] = (7, 5)
 
     @classmethod
     def start(cls, config: Config):
@@ -85,15 +97,19 @@ class Run:
             ["nvidia-smi", "--id=0", "--query-gpu=name,compute_cap,memory.total,driver_version",
              "--format=csv,noheader"], text=True
         ).strip()
-        if gpu.split(",")[1].strip() != "7.5":
-            raise RuntimeError(f"Select a T4 Colab runtime. Found {gpu}")
+        name, capability, memory, driver = (part.strip() for part in gpu.split(","))
+        sm = tuple(map(int, capability.split(".")))
+        if sm != (7, 5):
+            raise RuntimeError(f"Select a T4 runtime for this branch. Found {gpu}")
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         output = config.output_root / stamp
         output.mkdir(parents=True)
         config.cache_dir.mkdir(parents=True, exist_ok=True)
         config.model_cache.mkdir(parents=True, exist_ok=True)
         print(gpu, "\nOutput:", output)
-        return cls(config, output)
+        run = cls(config, output, sm)
+        run.json("gpu.json", {"name": name, "compute_capability": capability, "memory": memory, "driver": driver})
+        return run
 
     def json(self, name, value):
         path = self.output / name
@@ -124,6 +140,9 @@ def environment():
     env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(PROJECT_ROOT), env.get("PYTHONPATH"))))
     env["CUDA_VISIBLE_DEVICES"] = "0"
     env.pop("GGML_CUDA_ENABLE_UNIFIED_MEMORY", None)
+    for key, directory in (("UV_CACHE_DIR", "uv-cache"), ("PIP_CACHE_DIR", "pip-cache"),
+                           ("TRITON_CACHE_DIR", "triton-cache"), ("FLASHINFER_WORKSPACE_BASE", "flashinfer")):
+        env.setdefault(key, str(STATE_DIR / directory))
     return env
 
 

@@ -146,6 +146,8 @@ KL характеризует изменение выходного распре
 
 [Открой бенчмарк в Colab](https://colab.research.google.com/github/Ferraronp/kv-cache-bridge/blob/sm75-t4-colab-single-gpu/notebooks/Gemma4_T4_KV_Quant_Benchmark.ipynb) и выбери T4. Ноутбук монтирует Drive, клонирует эту ветку и запускает подготовку и замеры из Python-модулей.
 
+В ноутбуке T4 также доступны [A/B prefill и батчевые тесты через буфер](docs/sm75-experiments.ru.md).
+
 - `builds_root` по умолчанию указывает на `/content/drive/MyDrive/Colab Notebooks/data/trtllm`. По умолчанию поиск также проверяет `trt-sm75/rc20` в My Drive и внутри его папок верхнего уровня. Можно указать саму папку сборки или её родительский каталог. Сборка содержит `manifest.json`, `runtime-lock.txt` и wheel в этой же папке или в `artifacts/`. Поиск проверяет Python 3.12, SM75, закреплённый коммит TensorRT-LLM и обе SHA-256.
 - Ноутбук переиспользует окружение T512 и сконвертированный checkpoint из `/content/trt-sm75`. В свежем runtime он восстанавливает wheel и lock и преобразует `Bekten/gemma-4-E4B-it-W8A16` из compressed tensors в ModelOpt W8A16. Для локальных копий можно задать `prepared_w8a16` и `existing_gguf`.
 - `lengths=LONG_LENGTHS` включает все семь длин. По умолчанию стоят четыре короткие длины и выгрузка `metrics`. Режимы `sample` и `full` дополнительно сохраняют KV и сырые логиты.

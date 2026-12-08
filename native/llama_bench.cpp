@@ -33,11 +33,15 @@ void require(bool ok, const char * detail) {
 }
 void cuda_check(int result) { require(result == 0, kv_error()); }
 
+#ifdef KV_EXPERIMENTS
+constexpr uint32_t max_prompt = 32768;
+#else
 constexpr uint32_t max_prompt = 4096;
+#endif
 constexpr uint32_t swa_window = 512;
 constexpr uint32_t kv_sections = 48;
 constexpr uint32_t max_slot_bytes = 16384 * max_prompt + 40960 * swa_window;
-constexpr uint32_t max_metadata_bytes = 2 * 24 + 12 * (max_prompt + swa_window) + 12 * kv_sections;
+constexpr uint32_t max_metadata_bytes = 2 * (24 + 7 * sizeof(uint32_t)) + 12 * (max_prompt + swa_window) + 12 * kv_sections;
 
 struct Placement {
     uint32_t source_offset;
@@ -48,13 +52,16 @@ struct Placement {
     size_t block_bytes() const {
         switch (dtype) {
         case GGML_TYPE_F16: return 2;
+#ifdef KV_RESIDENT
+        case GGML_TYPE_F8_E4M3: return 1;
+#endif
         case GGML_TYPE_Q8_0: return 34;
         case GGML_TYPE_Q4_0: return 18;
         default: throw std::runtime_error("Unknown A-to-KV placement type");
         }
     }
 
-    size_t block_values() const { return dtype == GGML_TYPE_F16 ? 1 : 32; }
+    size_t block_values() const { return ggml_blck_size(static_cast<ggml_type>(dtype)); }
 };
 static_assert(sizeof(Placement) == 16);
 
@@ -115,6 +122,10 @@ struct Input {
     }
 };
 
+#ifdef KV_RESIDENT
+#include "kv_live.h"
+#endif
+
 struct Mapping {
     void * ptr{};
     explicit Mapping(const char * path) {
@@ -170,14 +181,14 @@ struct Batch {
     explicit Batch(int capacity) : value(llama_batch_init(capacity, 0, 1)) {}
     ~Batch() { llama_batch_free(value); }
 
-    void eval(llama_context * ctx, const llama_token * tokens, int count, llama_pos start) {
+    void eval(llama_context * ctx, const llama_token * tokens, int count, llama_pos start, bool want_logits = true) {
         value.n_tokens = count;
         for (int i = 0; i < count; ++i) {
             value.token[i] = tokens[i];
             value.pos[i] = start + i;
             value.n_seq_id[i] = 1;
             value.seq_id[i][0] = 0;
-            value.logits[i] = i == count - 1;
+            value.logits[i] = want_logits && i == count - 1;
         }
         require(llama_decode(ctx, value) == 0, "llama_decode failed");
         llama_synchronize(ctx);
@@ -195,6 +206,9 @@ void load_backends() {
 
 ggml_type cache_type(const std::string & name) {
     if (name == "f16") return GGML_TYPE_F16;
+#ifdef KV_RESIDENT
+    if (name == "f8_e4m3") return GGML_TYPE_F8_E4M3;
+#endif
     if (name == "q8_0") return GGML_TYPE_Q8_0;
     if (name == "q4_0") return GGML_TYPE_Q4_0;
     throw std::runtime_error("Unknown cache type " + name);
@@ -230,14 +244,14 @@ void check_flash(ggml_backend_dev_t device, ggml_type k, ggml_type v) {
     }
 }
 
-std::vector<llama_token> warm_tokens(const Path & path) {
+std::vector<llama_token> read_token_file(const Path & path, uint32_t limit) {
     std::ifstream file(path, std::ios::binary);
     uint32_t count = 0;
     file.read(reinterpret_cast<char *>(&count), sizeof(count));
-    require(file.good() && count > 0 && count <= 512, "Invalid warmup token count");
+    require(file.good() && count > 0 && count <= limit, "Invalid token file count");
     std::vector<llama_token> ids(count);
     file.read(reinterpret_cast<char *>(ids.data()), count * sizeof(llama_token));
-    require(file.good() && file.peek() == EOF, "Invalid warmup token file");
+    require(file.good() && file.peek() == EOF, "Invalid token file");
     return ids;
 }
 
@@ -272,7 +286,7 @@ llama_token greedy(const llama_vocab * vocab, const float * logits, bool & suppr
 }
 
 double warmup(llama_context * ctx, const llama_vocab * vocab, const Path & path, int steps, uint32_t seed) {
-    auto ids = warm_tokens(path);
+    auto ids = read_token_file(path, 512);
     for (auto id : ids) valid_token(vocab, id);
     Batch batch(static_cast<int>(ids.size()));
     const auto start = Clock::now();
@@ -306,10 +320,11 @@ double warmup(llama_context * ctx, const llama_vocab * vocab, const Path & path,
     return elapsed;
 }
 
-void decode_request(llama_context * ctx, const llama_vocab * vocab, const Mapping & mapping,
+void decode_request(llama_context * ctx, const llama_vocab * vocab, const Mapping * mapping,
                     const Path & dir, int context, int steps, size_t arena_bytes,
-                    const std::string & command) {
-    const bool diagnostic = command == "DIAG";
+                    const std::string & command, bool first_reply = false) {
+    const bool native_diagnostic = command == "NATIVE_DIAG_INTERNAL";
+    const bool diagnostic = command == "DIAG" || native_diagnostic;
     const bool dump = command == "DUMP";
     const Input input(dir / "request.bin");
     const auto n = static_cast<int>(input.prompt.size());
@@ -320,20 +335,27 @@ void decode_request(llama_context * ctx, const llama_vocab * vocab, const Mappin
     for (auto id : input.forced) valid_token(vocab, id);
     valid_token(vocab, input.seed);
 
-    require(input.arena_offset <= arena_bytes && input.source_bytes <= arena_bytes - input.arena_offset,
-            "FP16 source slot exceeds the CUDA IPC allocation");
     const auto placement_start = Clock::now();
     float gpu_ms = 0;
-    const auto * src = static_cast<const uint8_t *>(mapping.ptr) + input.arena_offset;
-    const char * range = dump ? "kv_archive_place" : diagnostic ? "kv_diag_place" : "kv_llama_place";
-    DirectPlacement placement{nullptr, src, input, range};
-    const bool restored = llama_state_seq_external(ctx, 0, input.metadata.data(), input.metadata.size(),
-                                                    input.target_bytes, DirectPlacement::run, &placement);
-    if (placement.phase) cuda_check(kv_end(placement.phase, &gpu_ms));
-    require(restored && placement.written == input.target_bytes && placement.section == kv_sections,
-            "Direct placement into the live llama.cpp KV tensors failed");
+    size_t copies = 0, kernels = 0;
+    if (mapping) {
+        require(input.arena_offset <= arena_bytes && input.source_bytes <= arena_bytes - input.arena_offset,
+                "FP16 source slot exceeds the CUDA IPC allocation");
+        const auto * src = static_cast<const uint8_t *>(mapping->ptr) + input.arena_offset;
+        const char * range = dump ? "kv_archive_place" : diagnostic ? "kv_diag_place" : "kv_llama_place";
+        DirectPlacement placement{nullptr, src, input, range};
+        const bool restored = llama_state_seq_external(ctx, 0, input.metadata.data(), input.metadata.size(),
+                                                        input.target_bytes, DirectPlacement::run, &placement);
+        if (placement.phase) cuda_check(kv_end(placement.phase, &gpu_ms));
+        require(restored && placement.written == input.target_bytes && placement.section == kv_sections,
+                "Direct placement into the live llama.cpp KV tensors failed");
+        copies = placement.copies;
+        kernels = placement.kernels;
+    }
     auto mem = llama_get_memory(ctx);
-    require(llama_memory_seq_pos_min(mem, 0) == input.swa_first && llama_memory_seq_pos_max(mem, 0) == n - 1,
+    const auto first_pos = llama_memory_seq_pos_min(mem, 0);
+    require((native_diagnostic ? first_pos >= 0 && first_pos <= input.swa_first : first_pos == input.swa_first) &&
+            llama_memory_seq_pos_max(mem, 0) == n - 1,
             "Restored SWA position range disagrees with the prompt");
     const double placement_ms = ms(placement_start);
 
@@ -366,13 +388,17 @@ void decode_request(llama_context * ctx, const llama_vocab * vocab, const Mappin
         const float * logits = logits_at_last(ctx);
         bool suppressed;
         llama_token prediction = greedy(vocab, logits, suppressed);
-        if (i == 0) first_ms = ms(start);
+        if (i == 0) {
+            first_ms = ms(start);
+            if (first_reply) std::cout << "FIRST_LLAMA " << prediction << std::endl;
+        }
         generated.push_back(prediction);
         if (suppressed) eog_steps.push_back(i);
         token = input.forced.empty() ? prediction : input.forced[i];
         if (diagnostic) raw.write(reinterpret_cast<const char *>(logits), vocab_size * sizeof(float));
     }
     const double elapsed = ms(start);
+    if (first_reply) std::cout << "GENERATED" << std::endl;
     if (diagnostic) {
         raw.flush();
         require(raw.good(), "Writing full logits failed");
@@ -383,10 +409,10 @@ void decode_request(llama_context * ctx, const llama_vocab * vocab, const Mappin
         << "{\"placement_wall_ms\":" << placement_ms
         << ",\"placement_cuda_event_ms\":" << gpu_ms
         << ",\"source_kv_bytes\":" << input.source_bytes
-        << ",\"placement_payload_bytes\":" << placement.written
-        << ",\"placement_copy_count\":" << placement.copies
-        << ",\"placement_quant_kernels\":" << placement.kernels
-        << ",\"quant_gpu_ms\":" << (placement.kernels ? gpu_ms : 0.0f)
+        << ",\"placement_payload_bytes\":" << input.target_bytes
+        << ",\"placement_copy_count\":" << copies
+        << ",\"placement_quant_kernels\":" << kernels
+        << ",\"quant_gpu_ms\":" << (kernels ? gpu_ms : 0.0f)
         << ",\"swa_first_position\":" << input.swa_first
         << ",\"prompt_tokens_reused\":" << n
         << ",\"prompt_tokens_recomputed\":0"
@@ -410,6 +436,11 @@ void decode_request(llama_context * ctx, const llama_vocab * vocab, const Mappin
     require(out.good(), "Writing llama.cpp report failed");
 }
 
+#ifdef KV_EXPERIMENTS
+#include "llama_experiments.inc"
+#include "llama_batch.inc"
+#endif
+
 int main(int argc, char ** argv) try {
     load_backends();
     if (argc == 2 && std::string(argv[1]) == "--check-libraries") {
@@ -425,13 +456,21 @@ int main(int argc, char ** argv) try {
         std::cout << "FLASH_OK\n";
         return 0;
     }
-    require(argc == 13, "Usage: kv_llama MODEL CONTROL_DIR IPC_A UUID CTX K V STEPS WARM_STEPS SEED ARENA_BYTES CUBIN");
+    require(argc == 13
+#ifdef KV_EXPERIMENTS
+            || argc == 14
+#endif
+            , "Usage: kv_llama MODEL CONTROL_DIR IPC_A UUID CTX K V STEPS WARM_STEPS SEED ARENA_BYTES CUBIN [BATCH]");
     const Path dir(argv[2]);
     const int context = std::stoi(argv[5]);
     const int steps = std::stoi(argv[8]);
     const int warm_steps = std::stoi(argv[9]);
     const uint32_t seed = std::stoul(argv[10]);
     const size_t arena_bytes = std::stoull(argv[11]);
+    const bool batch_mode = argc == 14;
+    const int max_batch = batch_mode ? std::stoi(argv[13]) : 1;
+    require(max_batch > 0 && max_batch <= 8 && (!batch_mode || (std::strcmp(argv[3], "-") == 0 && steps >= 2)),
+            "Invalid resident batch configuration");
     require(steps > 0 && steps <= 128 && warm_steps > 0, "Invalid generation length");
     cuda_check(kv_init());
     std::array<char, 33> identity{};
@@ -445,13 +484,17 @@ int main(int argc, char ** argv) try {
     auto model = std::unique_ptr<llama_model, decltype(&llama_model_free)>(
         llama_model_load_from_file(argv[1], params), llama_model_free);
     require(model != nullptr, "Could not load base GGUF");
+#ifdef KV_EXPERIMENTS
+    require(context <= llama_model_n_ctx_train(model.get()), "Context exceeds the GGUF training context");
+#endif
     const auto * vocab = llama_model_get_vocab(model.get());
 
     auto cp = llama_context_default_params();
-    cp.n_ctx = context;
-    cp.n_batch = context;
+    cp.n_ctx = context * max_batch;
+    cp.n_batch = batch_mode ? 512 * max_batch : context;
     cp.n_ubatch = 128;
-    cp.n_seq_max = 1;
+    cp.n_seq_max = max_batch;
+    if (batch_mode) cp.kv_unified = false;
     cp.type_k = cache_type(argv[6]);
     cp.type_v = cache_type(argv[7]);
     cp.swa_full = true;
@@ -460,9 +503,22 @@ int main(int argc, char ** argv) try {
     auto ctx = std::unique_ptr<llama_context, decltype(&llama_free)>(
         llama_init_from_model(model.get(), cp), llama_free);
     require(ctx != nullptr, "Could not initialize llama.cpp context");
+    if (batch_mode) require(llama_n_ctx_seq(ctx.get()) >= static_cast<uint32_t>(context), "Batch context too small");
     llama_synchronize(ctx.get());
-    Mapping mapping(argv[3]);
-    if (cp.type_k != GGML_TYPE_F16 || cp.type_v != GGML_TYPE_F16) cuda_check(kv_load_quant(argv[12]));
+    std::unique_ptr<Mapping> mapping;
+#ifdef KV_RESIDENT
+    const bool resident = std::strcmp(argv[3], "-") == 0;
+    std::unique_ptr<Input> pending;
+#ifdef KV_EXPERIMENTS
+    BatchInputs batch_pending;
+#endif
+#else
+    const bool resident = false;
+#endif
+    if (!resident) {
+        mapping = std::make_unique<Mapping>(argv[3]);
+        if (cp.type_k != GGML_TYPE_F16 || cp.type_v != GGML_TYPE_F16) cuda_check(kv_load_quant(argv[12]));
+    }
     const double load_ms = ms(load_start);
 
     std::cout << "READY " << load_ms << std::endl;
@@ -473,14 +529,86 @@ int main(int argc, char ** argv) try {
             const double elapsed = warmup(ctx.get(), vocab, dir / "warm.ids", warm_steps, seed);
             std::cout << "WARM " << elapsed << std::endl;
         } else if (cmd == "CLEAR") {
+#ifdef KV_RESIDENT
+            pending.reset();
+#ifdef KV_EXPERIMENTS
+            batch_pending.clear();
+#endif
+#endif
             const auto start = Clock::now();
             llama_synchronize(ctx.get());
             llama_memory_clear(llama_get_memory(ctx.get()), true);
             llama_synchronize(ctx.get());
             require(llama_memory_seq_pos_max(llama_get_memory(ctx.get()), 0) == -1, "KV clear left occupied positions");
             std::cout << "CLEAR " << ms(start) << std::endl;
+#ifdef KV_RESIDENT
+        } else if (cmd == "PLAN") {
+            require(resident && !pending, "Receive slot already prepared");
+            const auto begin = Clock::now();
+            pending = std::make_unique<Input>(dir / "request.bin");
+            require(pending->prompt.size() + steps <= static_cast<size_t>(context), "Prompt exceeds context");
+            llama_synchronize(ctx.get());
+            ReceivePlan plan(dir / "receive.bin");
+            require(llama_state_seq_external(ctx.get(), 0, pending->metadata.data(), pending->metadata.size(),
+                        pending->target_bytes, ReceivePlan::export_slot, &plan) && plan.written == pending->target_bytes,
+                    "Failed to expose llama.cpp's working KV allocation");
+            plan.file.close();
+            require(plan.file.good(), "Could not write receive metadata");
+            std::cout << "PLANNED " << ms(begin) << std::endl;
+#ifdef KV_EXPERIMENTS
+        } else if (cmd == "BATCH_PLAN") {
+            require(batch_mode && batch_pending.empty() && !pending, "Batch receive slots already prepared");
+            batch_pending = batch_inputs(dir, max_batch, context, steps);
+            const double elapsed = plan_batch(ctx.get(), dir, batch_pending);
+            std::cout << "BATCH_PLANNED " << elapsed << std::endl;
+        } else if (cmd == "BATCH_NATIVE" || cmd == "BATCH_DECODE"
+                || cmd == "BATCH_DECODE_PREFIX" || cmd == "BATCH_CHECK_PREFIX") {
+            require(batch_mode && !pending, "Batch runner configuration was not selected");
+            const bool prefix = cmd == "BATCH_DECODE_PREFIX" || cmd == "BATCH_CHECK_PREFIX";
+            const bool hybrid = cmd != "BATCH_NATIVE";
+            auto ready = batch_inputs(dir, max_batch, context, steps + int(prefix));
+            require(hybrid ? batch_pending.size() == ready.size() : batch_pending.empty(),
+                    "Batch plan and decode sizes differ");
+            if (hybrid) {
+                for (size_t i = 0; i < ready.size(); ++i) {
+                    require(ready[i].prompt == batch_pending[i].prompt &&
+                            ready[i].metadata == batch_pending[i].metadata &&
+                            ready[i].target_bytes == batch_pending[i].target_bytes, "Batch receive slot changed");
+                }
+            }
+            batch_pending.clear();
+            const auto suffix = prefix ? read_token_file(dir / "last-prompt.ids", max_batch) : std::vector<llama_token>{};
+            require(!prefix || suffix.size() == ready.size(), "Missing last prompt tokens for the batch");
+            run_batch(ctx.get(), vocab, dir, ready, steps, hybrid, suffix, cmd == "BATCH_CHECK_PREFIX");
+        } else if (cmd == "NATIVE" || cmd == "NATIVE_KV" || cmd == "NATIVE_DIAG") {
+            require(resident && !pending, "Native request requires an empty sequence");
+            native_request(ctx.get(), vocab, dir, context, steps, cmd);
+        } else if (cmd == "SNAPSHOT") {
+            require(resident && pending, "Snapshot requires a live imported sequence");
+            snapshot_kv(ctx.get(), dir);
+            std::cout << "SNAPSHOT" << std::endl;
+        } else if (cmd == "HYBRID" || cmd == "HYBRID_DIAG") {
+            const Input ready(dir / "request.bin");
+            require(resident && pending && ready.prompt == pending->prompt &&
+                    ready.metadata == pending->metadata && ready.target_bytes == pending->target_bytes,
+                    "Live placement does not match the prepared slot");
+            pending.reset();
+            require(steps > 1, "Hybrid timing requires at least two generated tokens");
+            const bool diag = cmd == "HYBRID_DIAG";
+            decode_request(ctx.get(), vocab, nullptr, dir, context, steps - 1, 0, diag ? "DIAG" : "RUN", !diag);
+            std::cout << "DONE" << std::endl;
+#endif
+#endif
         } else if (cmd == "RUN" || cmd == "DIAG" || cmd == "DUMP") {
-            decode_request(ctx.get(), vocab, mapping, dir, context, steps, arena_bytes, cmd);
+#ifdef KV_RESIDENT
+            if (resident) {
+                const Input ready(dir / "request.bin");
+                require(pending && ready.prompt == pending->prompt && ready.metadata == pending->metadata &&
+                        ready.target_bytes == pending->target_bytes, "Live placement does not match the prepared slot");
+                pending.reset();
+            }
+#endif
+            decode_request(ctx.get(), vocab, mapping.get(), dir, context, steps, arena_bytes, cmd);
             std::cout << (cmd == "DUMP" ? "DUMPED" : "DONE") << std::endl;
         } else {
             throw std::runtime_error("Invalid runner command");

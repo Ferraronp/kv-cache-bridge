@@ -63,8 +63,9 @@ def run_experiment(run, cuda, trt_env, models):
         "TLLM_WORKER_USE_SINGLE_PROCESS", "TRT_LLM_DISABLE_LOAD_WEIGHTS_IN_PARALLEL",
         "TRTLLM_SKIP_KV_CACHE_ESTIMATION", "TRTLLM_PLE_LOADER_PATCH_SHA256",
         "HF_HUB_DISABLE_TELEMETRY", "CUDA_VISIBLE_DEVICES", "PYTORCH_ALLOC_CONF",
+        "CUDA_HOME", "CUDA_PATH", "LIBRARY_PATH",
     )}
-    trt_overrides["LD_LIBRARY_PATH"] = os.pathsep.join([*cuda.library_dirs, trt_overrides["LD_LIBRARY_PATH"]])
+    trt_overrides["LD_LIBRARY_PATH"] = os.pathsep.join([trt_overrides["LD_LIBRARY_PATH"], *cuda.library_dirs])
     config = {
         "run_dir": str(output), "lengths": cfg.lengths, "repeats": cfg.repeats,
         "context": cfg.context, "trt_context": T512_CONTEXT,
@@ -108,22 +109,30 @@ def run_experiment(run, cuda, trt_env, models):
     return result
 
 
-def pack_results(run):
+def pack_results(run, *, include_logs=False):
     output = run.output
     export_mode = run.config.export_mode
     archive = output.parent / f"gemma4_kv_quant_bench_{export_mode}_{output.name}.zip"
+    pending = archive.with_suffix(".zip.part")
     start = perf_counter()
-    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=3, allowZip64=True) as files:
-        for path in sorted(output.rglob("*")):
-            relative = path.relative_to(output)
-            if not path.is_file() or "logits" in relative.parts or path.name == "handoff.sqlite":
-                continue
-            if export_mode == "metrics" and "kv_snapshots" in relative.parts:
-                continue
-            if export_mode != "full" and "kv_snapshots" not in relative.parts and path.suffix not in {".json", ".csv"}:
-                continue
-            files.write(path, relative)
-        files.writestr("archive_metrics.json", json.dumps({"zip_write_wall_ms": (perf_counter() - start) * 1000}, indent=2))
+    extensions = {".json", ".csv", ".log"} if include_logs else {".json", ".csv"}
+    try:
+        with zipfile.ZipFile(pending, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=3, allowZip64=True) as files:
+            for path in sorted(output.rglob("*")):
+                relative = path.relative_to(output)
+                if not path.is_file() or "logits" in relative.parts or path.name == "handoff.sqlite":
+                    continue
+                if export_mode == "metrics" and "kv_snapshots" in relative.parts:
+                    continue
+                if export_mode != "full" and "kv_snapshots" not in relative.parts and path.suffix not in extensions:
+                    continue
+                files.write(path, relative)
+            files.writestr("archive_metrics.json", json.dumps(
+                {"zip_write_wall_ms": (perf_counter() - start) * 1000}, indent=2
+            ))
+        pending.replace(archive)
+    finally:
+        pending.unlink(missing_ok=True)
     print(archive.name, f"{archive.stat().st_size / 2**20:.2f} MiB")
     return archive
 

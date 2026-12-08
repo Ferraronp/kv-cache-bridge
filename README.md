@@ -146,6 +146,8 @@ Near-term work focuses on validating the converter against reference implementat
 
 [Open the benchmark in Colab](https://colab.research.google.com/github/Ferraronp/kv-cache-bridge/blob/sm75-t4-colab-single-gpu/notebooks/Gemma4_T4_KV_Quant_Benchmark.ipynb) and select a T4 GPU. The notebook mounts Drive, clones this branch, and calls the runtime preparation and benchmark modules.
 
+The T4 notebook also includes [prefill A/B and buffered batch benchmarks](docs/sm75-experiments.ru.md).
+
 - `builds_root` defaults to `/content/drive/MyDrive/Colab Notebooks/data/trtllm`. The default also checks `trt-sm75/rc20` at the My Drive root and inside its top-level folders. An explicit `builds_root` accepts a saved build or its parent. A saved build contains `manifest.json`, `runtime-lock.txt`, and the wheel under `artifacts/`. The wheel can also sit alongside the manifest, as in the T512 notebook. The resolver checks Python 3.12, SM75, the pinned TensorRT-LLM revision, and the wheel and lock SHA-256 digests.
 - The runner reuses the T512 environment and converted checkpoint under `/content/trt-sm75`. On a fresh runtime it restores the wheel and lock, and converts `Bekten/gemma-4-E4B-it-W8A16` from compressed tensors to ModelOpt W8A16 for TRT. Use `prepared_w8a16` and `existing_gguf` to point to other local copies.
 - Use `lengths=LONG_LENGTHS` to reproduce the seven-length matrix. The notebook defaults to four short lengths and the `metrics` export mode. The `sample` and `full` modes also save KV snapshots and raw diagnostic logits.

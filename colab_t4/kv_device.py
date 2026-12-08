@@ -58,9 +58,22 @@ class Device:
 
     @contextmanager
     def opened(self, handle_path, expected_uuid):
+        with self.open_handle(Path(handle_path).read_bytes(), expected_uuid) as pointer:
+            yield pointer
+
+    def export_range(self, ptr, size):
+        export = self.lib.kv_export_range
+        export.argtypes = [PTR, SIZE, PTR, C.POINTER(SIZE), C.POINTER(SIZE)]
+        export.restype = C.c_int
+        handle = C.create_string_buffer(64)
+        offset, capacity = SIZE(), SIZE()
+        self.call("export_range", ptr, size, handle, C.byref(offset), C.byref(capacity))
+        return handle.raw, offset.value, capacity.value
+
+    @contextmanager
+    def open_handle(self, data, expected_uuid):
         if self.uuid != expected_uuid:
             raise RuntimeError(f"CUDA device UUID differs: {self.uuid} vs {expected_uuid}")
-        data = Path(handle_path).read_bytes()
         if len(data) != 64:
             raise ValueError("Invalid CUDA IPC memory handle size")
         ptr = PTR()
@@ -80,6 +93,24 @@ class Device:
                 yield lambda dst, src, count, dtype: self.call("quant", phase, dst, src, count, dtype)
             else:
                 yield lambda dst, src, length: self.call("copy", phase, dst, src, length)
+        finally:
+            elapsed = C.c_float()
+            self.call("end", phase, C.byref(elapsed))
+            metrics.update(cuda_event_ms=elapsed.value, wall_ms=(perf_counter() - start) * 1000)
+
+    @contextmanager
+    def live_phase(self, name, metrics):
+        convert = self.lib.kv_convert_live
+        convert.argtypes = [PTR, PTR, PTR, SIZE, C.c_int, C.c_int]
+        convert.restype = C.c_int
+        phase = PTR()
+        start = perf_counter()
+        self.call("begin", name.encode(), C.byref(phase))
+        try:
+            yield lambda dst, src, values, span, src_type, dst_type: (
+                self.call("copy", phase, dst, src, span) if src_type == dst_type
+                else self.call("convert_live", phase, dst, src, values, src_type, dst_type)
+            )
         finally:
             elapsed = C.c_float()
             self.call("end", phase, C.byref(elapsed))

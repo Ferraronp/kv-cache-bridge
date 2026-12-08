@@ -10,3 +10,5 @@ The Colab runner loads the official llama.cpp **b11896 CUDA 12.8** backend and t
 | `kv_quant_sm75.cubin` | `kv_quant.cu`, compiled for `sm_75` with FP32 multiply-add fusion disabled |
 
 The patched library delegates slot selection to llama.cpp, then invokes a callback on the destination CUDA tensors. The runner uses that callback to copy FP16 rows or quantize the mapped source into the active KV cache. The overlay includes the llama.cpp and NVTX license notices.
+
+The prefill and batch benchmark builds a separate adapter against b13030. On SM75, it exports a GPU staging allocation from the benchmark process, uses it to retain FP16 KV across the engine switch, and fills llama.cpp's batch receive slots after TRT exits. The checked-in b11896 bundle still serves the original quantization notebook cells.

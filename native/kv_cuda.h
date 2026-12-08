@@ -32,3 +32,12 @@ int kv_upload_probe(void * dst, const void * host, size_t bytes);
 #ifdef __cplusplus
 }
 #endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+int kv_export_range(const void * ptr, size_t bytes, void * handle64, size_t * offset, size_t * capacity);
+int kv_convert_live(void * phase, void * dst, const void * src, size_t values, int src_type, int dst_type);
+#ifdef __cplusplus
+}
+#endif

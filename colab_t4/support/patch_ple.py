@@ -115,6 +115,37 @@ LEGACY_GPU_LOADER = """    def load_weights(self, weights, allow_partial_loading
 """
 
 
+def use_gpu_ple(embedding, inference_mode):
+    """Switch the verified CPU-patched class to CUDA in this worker only."""
+    del embedding._apply
+
+    def load_weights(self, weights, allow_partial_loading=False):
+        if self.weight.numel() < (1 << 30):
+            return super(embedding, self).load_weights(weights, allow_partial_loading)
+        if self.tp_size != 1 or self.padding_size or allow_partial_loading:
+            raise RuntimeError("GPU PLE loading requires a complete, unpadded TP=1 checkpoint")
+        if len(weights) != 1 or "weight" not in weights[0]:
+            raise RuntimeError("Expected one complete PLE weight tensor")
+        source = weights[0]["weight"]
+        destination = self.weight.data
+        shape = tuple(source.shape if hasattr(source, "shape") else source.get_shape())
+        if destination.device.type != "cuda" or tuple(destination.shape) != shape:
+            raise RuntimeError(f"GPU PLE destination mismatch: {destination.device}, {destination.shape}, {shape}")
+        # Copy straight into the final allocation, 16 MiB of rows at a time.
+        rows = max(1, (16 << 20) // (destination.shape[1] * destination.element_size()))
+        for first in range(0, destination.shape[0], rows):
+            stop = min(first + rows, destination.shape[0])
+            destination[first:stop].copy_(source[first:stop], non_blocking=False)
+        print(f"[PLE CUDA] loaded {tuple(destination.shape)} {destination.dtype}", flush=True)
+
+    @inference_mode()
+    def forward(self, input_ids):
+        return super(embedding, self).forward(input_ids) * self.embed_scale
+
+    embedding.load_weights = load_weights
+    embedding.forward = forward
+
+
 def patch_ple(wheel):
     distribution = importlib.metadata.distribution("tensorrt-llm")
     path = Path(distribution.locate_file(MODEL_FILE))
