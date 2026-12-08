@@ -3,7 +3,7 @@
 from .resident_layout import prompt_ids
 
 BATCH_SIZES = (1, 2, 4, 8)
-FIXED_LENGTHS = (1024, 4096)
+FIXED_LENGTHS = (1024, 2048, 4096)
 MIXED_LENGTHS = (1024, 4096, 512, 2048)
 
 

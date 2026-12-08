@@ -53,8 +53,10 @@ llama_token batch_prediction(llama_context * ctx, const llama_vocab * vocab, int
 }
 
 void run_batch(llama_context * ctx, const llama_vocab * vocab, const Path & dir,
-               const BatchInputs & inputs, int steps, bool hybrid) {
+               const BatchInputs & inputs, int steps, bool hybrid,
+               const std::vector<llama_token> & last_prompt, bool check_logits) {
     const int count = inputs.size();
+    const bool prefix = !last_prompt.empty();
     constexpr int chunk = 512;
     Batch batch(chunk * count);
     const auto mem = llama_get_memory(ctx);
@@ -70,8 +72,10 @@ void run_batch(llama_context * ctx, const llama_vocab * vocab, const Path & dir,
             require(llama_memory_seq_pos_min(mem, slot) == input.swa_first &&
                     llama_memory_seq_pos_max(mem, slot) == static_cast<llama_pos>(input.prompt.size()) - 1,
                     "Imported batch sequence positions disagree with its prompt");
-            valid_token(vocab, input.seed);
-            output[slot].push_back(input.seed);
+            if (!prefix) {
+                valid_token(vocab, input.seed);
+                output[slot].push_back(input.seed);
+            }
             payload_bytes += input.target_bytes;
         } else {
             require(llama_memory_seq_pos_max(mem, slot) == -1, "Native batch sequence was not cleared");
@@ -107,22 +111,49 @@ void run_batch(llama_context * ctx, const llama_vocab * vocab, const Path & dir,
     }
     const double prefill_ms = hybrid ? 0.0 : ms(start);
     const auto decode = Clock::now();
+    if (prefix) {
+        batch.value.n_tokens = 0;
+        for (int slot = 0; slot < count; ++slot) {
+            valid_token(vocab, last_prompt[slot]);
+            logits[slot] = append_token(batch, last_prompt[slot], inputs[slot].prompt.size(), slot, true);
+        }
+        eval_batch(ctx, batch);
+        std::ofstream first_logits;
+        if (check_logits) {
+            first_logits.open(dir / "first-logits.f32", std::ios::binary | std::ios::trunc);
+            require(first_logits.good(), "Cannot write first-token logits");
+        }
+        for (int slot = 0; slot < count; ++slot) {
+            const auto pos = static_cast<llama_pos>(inputs[slot].prompt.size());
+            require(llama_memory_seq_pos_max(mem, slot) == pos, "Last prompt token was not appended at the prefix boundary");
+            output[slot].push_back(batch_prediction(ctx, vocab, logits[slot]));
+            first_tokens[slot] = ms(decode);
+            if (check_logits) {
+                const float * row = llama_get_logits_ith(ctx, logits[slot]);
+                first_logits.write(reinterpret_cast<const char *>(row), llama_vocab_n_tokens(vocab) * sizeof(float));
+            }
+        }
+        if (check_logits) {
+            first_logits.close();
+            require(first_logits.good(), "Could not write all first-token logits");
+        }
+    }
     for (int step = 1; step < steps; ++step) {
         batch.value.n_tokens = 0;
         for (int slot = 0; slot < count; ++slot) {
-            const auto pos = inputs[slot].prompt.size() + step - 1;
+            const auto pos = inputs[slot].prompt.size() + int(prefix) + step - 1;
             logits[slot] = append_token(batch, output[slot].back(), pos, slot, true);
         }
         eval_batch(ctx, batch);
         for (int slot = 0; slot < count; ++slot) {
             output[slot].push_back(batch_prediction(ctx, vocab, logits[slot]));
-            if (hybrid && step == 1) first_tokens[slot] = ms(decode);
+            if (hybrid && !prefix && step == 1) first_tokens[slot] = ms(decode);
         }
     }
     const double decode_ms = ms(decode);
     const double total_ms = ms(start);
     for (int slot = 0; slot < count; ++slot) {
-        require(llama_memory_seq_pos_max(mem, slot) == static_cast<llama_pos>(inputs[slot].prompt.size()) + steps - 2,
+        require(llama_memory_seq_pos_max(mem, slot) == static_cast<llama_pos>(inputs[slot].prompt.size()) + int(prefix) + steps - 2,
                 "Batch decode did not advance each sequence exactly once per step");
     }
     std::ofstream report(dir / "llama_batch.json");
@@ -132,6 +163,8 @@ void run_batch(llama_context * ctx, const llama_vocab * vocab, const Path & dir,
            << ",\"max_decode_batch\":" << count
            << ",\"prompt_tokens_reused\":" << (hybrid ? prompt_tokens : 0)
            << ",\"prompt_tokens_recomputed\":" << (hybrid ? 0 : prompt_tokens)
+           << ",\"last_prompt_tokens_evaluated\":" << (prefix ? count : 0)
+           << ",\"vocab_size\":" << llama_vocab_n_tokens(vocab)
            << ",\"transfer_payload_bytes\":" << payload_bytes << ",\"first_tokens_ms\":[";
     for (int slot = 0; slot < count; ++slot) {
         if (slot) report << ',';

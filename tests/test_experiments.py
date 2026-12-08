@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from colab_t4 import batch_bench, experiments, prefill_smoke, trt_runtime
 from colab_t4.batch_layout import BatchTracker, batch_prompts
+from colab_t4.kv_writer_forward import write_prompt_kv
 from colab_t4.bench_layout import TYPE, plan
 from colab_t4.config import Config, Run
 from colab_t4.experiment_assets import reuse_trt_checkpoint
@@ -112,6 +113,69 @@ class ExperimentsTest(unittest.TestCase):
                 second = struct.pack("<I", 4) + single[global_section + 4:] + bytes(12)
                 self.assertEqual(metadata, first + second)
 
+    def test_prefix_control_keeps_last_token_outside_the_kv_snapshot(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lengths = (512, 513, 514, 4096)
+            prompts = batch_prompts(lengths, 5)
+            batch_bench.configure_case(root, lengths, 5, 4, prefix=True)
+            suffix = struct.unpack("<5I", (root / "last-prompt.ids").read_bytes())
+            self.assertEqual(suffix, (4, *(ids[-1] for ids in prompts)))
+            header = struct.Struct("<4s8IQ")
+            for slot, prompt in enumerate(prompts):
+                raw = (root / f"slot-{slot}" / "request.bin").read_bytes()
+                _, n, seed, n_meta, payload, _, _, _, swa_first, _ = header.unpack_from(raw)
+                self.assertEqual((n, seed, swa_first), (len(prompt) - 1, 0, max(0, len(prompt) - 1 - 512)))
+                self.assertEqual(struct.unpack_from(f"<{n}I", raw, header.size), tuple(prompt[:-1]))
+                want_meta, _, want_payload = plan(n, TARGET_FORMATS["fp16"], streams=4)
+                start = header.size + n * 4
+                self.assertEqual((raw[start:start + n_meta], payload), (want_meta, want_payload))
+
+    def test_writer_only_forward_runs_24_layers_with_original_positions_and_ple(self):
+        calls = []
+
+        class Hidden:
+            def to(self, dtype):
+                self.dtype = dtype
+                return self
+
+            def new_zeros(self, shape, *, dtype):
+                return shape, dtype
+
+        class PerLayer:
+            def __getitem__(self, args):
+                return args[1]
+
+        hidden = Hidden()
+        meta = SimpleNamespace(num_contexts=4, num_generations=0)
+        positions = [12, 13]
+        ids = [70, 71]
+        def embedding(tokens):
+            self.assertEqual(tokens, ids)
+            return hidden
+
+        def layer(index):
+            def forward(**kwargs):
+                self.assertEqual(kwargs, {"position_ids": positions, "hidden_states": hidden,
+                                          "attn_metadata": meta, "attention_mask_data": None,
+                                          "per_layer_input": index})
+                calls.append(index)
+                return hidden
+            return forward
+
+        def ple(tokens, states):
+            self.assertEqual((tokens, states, hidden.dtype), (ids, hidden, "fp16"))
+            return PerLayer()
+
+        model = SimpleNamespace(model=SimpleNamespace(embed_tokens=embedding, dtype="fp16",
+                                                      _compute_per_layer_inputs=ple, layers=[layer(i) for i in range(42)]),
+                                vocab_size_padded=262144)
+        self.assertEqual(write_prompt_kv(model, 24, "fp32", meta, ids, positions), ((4, 262144), "fp32"))
+        self.assertEqual(calls, list(range(24)))
+        meta.num_generations = 1
+        with self.assertRaisesRegex(RuntimeError, "text prefill"):
+            write_prompt_kv(model, 24, "fp32", meta, ids, positions)
+
     def test_batch_ipc_maps_shared_handle_once_and_rejects_overlapping_slots(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -190,6 +254,77 @@ class ExperimentsTest(unittest.TestCase):
                                              SimpleNamespace(peak=lambda *_: {}))
             self.assertEqual(row["handoff_ms"], 3)
             self.assertEqual(row["prompt_tokens_reused"], sum(lengths))
+
+    def test_tail_ab_uses_same_prefix_on_both_paths_and_pairs_by_repeat(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lengths = (513, 1024)
+            imported = tuple(n - 1 for n in lengths)
+            payload = sum(plan(n, TARGET_FORMATS["fp16"])[2] for n in imported)
+            calls = []
+            rows = []
+            vram = SimpleNamespace(peak=lambda *_: {})
+
+            def trt(expected, cmd):
+                calls.append(cmd)
+                self.assertEqual(expected, "BATCH_DONE")
+                this_pipeline = "hybrid-kv-only" if cmd == "BATCH_PREFILL_KV" else "hybrid-full-prefix"
+                layers = 24 if this_pipeline == "hybrid-kv-only" else 42
+                save_json(root / "trt_batch.json", {
+                    "output_tokens": [], "prefill_ms": layers, "prefill_cuda_ms": layers,
+                    "max_context_batch": 2, "first_context_batch": 2, "queue_arrivals": 2, "prefill_forwards": [],
+                    "first_tokens_ms": [], "context_ready_ms": [3, 4], "ipc_map_ms": 1,
+                    "trt_prompt_tokens": sum(imported), "trt_layers_per_forward": layers,
+                    "transfers": [{"payload_bytes": payload, "handoff_ms": 1, "cuda_event_ms": .5}],
+                })
+
+            def llama(expected, cmd):
+                calls.append(cmd)
+                if cmd == "CLEAR":
+                    return []
+                if cmd == "BATCH_PLAN":
+                    return ["1"]
+                self.assertEqual((expected, cmd), ("BATCH_DONE", "BATCH_DECODE_PREFIX"))
+                save_json(root / "llama_batch.json", {
+                    "output_tokens": [[15, 16], [25, 26]], "prompt_tokens_reused": sum(imported),
+                    "prompt_tokens_recomputed": 0, "last_prompt_tokens_evaluated": 2, "transfer_payload_bytes": payload,
+                    "first_tokens_ms": [1, 1], "max_decode_batch": 2,
+                })
+
+            for pipeline in batch_bench.TAIL_PIPELINES:
+                batch_bench.configure_case(root, lengths, 0, 2, prefix=True)
+                row = batch_bench.timed_pipeline(pipeline, trt, llama, root, lengths, 2, vram)
+                rows.append({**row, "batch_size": 2, "workload": "mixed", "repeat": 1, "batch_verified": True,
+                             "lengths": lengths})
+            self.assertEqual(calls, ["CLEAR", "BATCH_PLAN", "BATCH_PREFILL_PREFIX", "BATCH_DECODE_PREFIX",
+                                     "CLEAR", "BATCH_PLAN", "BATCH_PREFILL_KV", "BATCH_DECODE_PREFIX"])
+            rows.append({**rows[1], "repeat": 2, "output_tokens": [[40], [41]]})
+            comparison, = batch_bench.tail_comparisons(rows, batch_bench.summarize(rows))
+            self.assertEqual(comparison["prefill_speedup"], 42 / 24)
+            self.assertEqual(comparison["pairs"], 1)
+            self.assertTrue(comparison["output_tokens_match"])
+            self.assertTrue(comparison["prefill_shapes_match"])
+
+    def test_untimed_tail_check_records_kv_and_logits_mismatches(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run = Run(Config(lengths=(1024,)), root, (8, 9))
+
+            def simulated(pipeline, trt, llama, directory, lengths, steps, vram, *, verify_io):
+                self.assertTrue(verify_io)
+                self.assertEqual(lengths, (514, 514))
+                second = pipeline == "hybrid-kv-only"
+                (directory / "first-logits.f32").write_bytes(struct.pack("<2f", 1.0, float(second)))
+                return {"pipeline": pipeline, "queue_arrivals": 2, "first_context_batch": 2,
+                        "vocab_size": 1, "output_tokens": [[7, 8], [7, 8]],
+                        "transfers": [{"slots": [1, 0], "kv_sha256": ["kv_for_slot1", "kv_for_slot0"]}]}
+
+            with patch.object(batch_bench, "timed_pipeline", side_effect=simulated):
+                with self.assertRaisesRegex(RuntimeError, "first logits"):
+                    batch_bench.verify_tail_boundary(run, None, None, root, 2, 2, None)
+            check = json.loads((root / "batch-2-tail-io.json").read_text())
+            self.assertFalse(check["match"])
+            self.assertEqual(check["pipelines"]["hybrid-kv-only"]["kv_sha256"], ["kv_for_slot0", "kv_for_slot1"])
 
     def test_swa_ab_warms_matching_single_pass_workers_and_keeps_the_baseline(self):
         with TemporaryDirectory() as tmp:

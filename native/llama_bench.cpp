@@ -244,14 +244,14 @@ void check_flash(ggml_backend_dev_t device, ggml_type k, ggml_type v) {
     }
 }
 
-std::vector<llama_token> warm_tokens(const Path & path) {
+std::vector<llama_token> read_token_file(const Path & path, uint32_t limit) {
     std::ifstream file(path, std::ios::binary);
     uint32_t count = 0;
     file.read(reinterpret_cast<char *>(&count), sizeof(count));
-    require(file.good() && count > 0 && count <= 512, "Invalid warmup token count");
+    require(file.good() && count > 0 && count <= limit, "Invalid token file count");
     std::vector<llama_token> ids(count);
     file.read(reinterpret_cast<char *>(ids.data()), count * sizeof(llama_token));
-    require(file.good() && file.peek() == EOF, "Invalid warmup token file");
+    require(file.good() && file.peek() == EOF, "Invalid token file");
     return ids;
 }
 
@@ -286,7 +286,7 @@ llama_token greedy(const llama_vocab * vocab, const float * logits, bool & suppr
 }
 
 double warmup(llama_context * ctx, const llama_vocab * vocab, const Path & path, int steps, uint32_t seed) {
-    auto ids = warm_tokens(path);
+    auto ids = read_token_file(path, 512);
     for (auto id : ids) valid_token(vocab, id);
     Batch batch(static_cast<int>(ids.size()));
     const auto start = Clock::now();
@@ -561,10 +561,12 @@ int main(int argc, char ** argv) try {
             batch_pending = batch_inputs(dir, max_batch, context, steps);
             const double elapsed = plan_batch(ctx.get(), dir, batch_pending);
             std::cout << "BATCH_PLANNED " << elapsed << std::endl;
-        } else if (cmd == "BATCH_NATIVE" || cmd == "BATCH_DECODE") {
+        } else if (cmd == "BATCH_NATIVE" || cmd == "BATCH_DECODE"
+                || cmd == "BATCH_DECODE_PREFIX" || cmd == "BATCH_CHECK_PREFIX") {
             require(batch_mode && !pending, "Batch runner configuration was not selected");
-            const bool hybrid = cmd == "BATCH_DECODE";
-            auto ready = batch_inputs(dir, max_batch, context, steps);
+            const bool prefix = cmd == "BATCH_DECODE_PREFIX" || cmd == "BATCH_CHECK_PREFIX";
+            const bool hybrid = cmd != "BATCH_NATIVE";
+            auto ready = batch_inputs(dir, max_batch, context, steps + int(prefix));
             require(hybrid ? batch_pending.size() == ready.size() : batch_pending.empty(),
                     "Batch plan and decode sizes differ");
             if (hybrid) {
@@ -575,7 +577,9 @@ int main(int argc, char ** argv) try {
                 }
             }
             batch_pending.clear();
-            run_batch(ctx.get(), vocab, dir, ready, steps, hybrid);
+            const auto suffix = prefix ? read_token_file(dir / "last-prompt.ids", max_batch) : std::vector<llama_token>{};
+            require(!prefix || suffix.size() == ready.size(), "Missing last prompt tokens for the batch");
+            run_batch(ctx.get(), vocab, dir, ready, steps, hybrid, suffix, cmd == "BATCH_CHECK_PREFIX");
         } else if (cmd == "NATIVE" || cmd == "NATIVE_KV" || cmd == "NATIVE_DIAG") {
             require(resident && !pending, "Native request requires an empty sequence");
             native_request(ctx.get(), vocab, dir, context, steps, cmd);

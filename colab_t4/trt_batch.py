@@ -13,6 +13,7 @@ import traceback
 from .batch_layout import BATCH_SIZES, BatchTracker, batch_prompts
 from .config import SUPPORTED_SMS, T512_ATTENTION, T512_CHUNK_TOKENS, T512_CONTEXT, prefill_controls
 from .kv_layout import GLOBAL, KINDS, SWA_WINDOW, export_layout, page_spans, position_start, row_bytes, save_json
+from .kv_writer_forward import write_prompt_kv
 from .prefill_profile import profile_forward, summarize_profile
 from .support.patch_ple import TAG as PLE_TAG, use_gpu_ple
 
@@ -420,10 +421,12 @@ try:
     def timed_batch_forward(self, *args, **kwargs):
         if active_batch is None:
             return original_forward(self, *args, **kwargs)
-        tracker, destinations, transfers, decode_events, before = active_batch
+        tracker, destinations, transfers, decode_events, before, writer_only, verify_kv = active_batch
         meta = kwargs.get("attn_metadata", args[0] if args else None)
         tracker.max_decode_batch = max(tracker.max_decode_batch, meta.num_generations)
         contexts = int(meta.num_contexts)
+        if writer_only and (not contexts or meta.num_generations):
+            raise RuntimeError("KV-only TRT unexpectedly scheduled decode")
         if not contexts:
             start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
             start.record()
@@ -450,7 +453,10 @@ try:
         if not tracker.forwards:
             tracker.first_context_ms = (time.perf_counter() - before) * 1000
         start.record()
-        logits = original_forward(self, *args, **kwargs)
+        if writer_only:
+            logits = write_prompt_kv(self, writer_count, torch.float32, *args, **kwargs)
+        else:
+            logits = original_forward(self, *args, **kwargs)
         end.record()
         end.synchronize()
         ready_ms = (time.perf_counter() - before) * 1000
@@ -469,19 +475,23 @@ try:
                 for dst, src, size in copies:
                     copy(dst, src, size)
             stats["handoff_ms"] = (time.perf_counter() - begin_transfer) * 1000
+            if verify_kv:
+                stats["kv_sha256"] = [destination_hash(dev, destinations[slot]) for slot, _ in completed]
             transfers.append(stats)
         return logits
 
-    def run_batch(case, destinations=None):
+    def run_batch(case, destinations=None, *, prefix=False, writer_only=False):
         global active_batch
         prompts = batch_prompts(case["lengths"], case["variant"])
+        if prefix:
+            prompts = [prompt[:-1] for prompt in prompts]
         steps = 1 if destinations is not None else case["steps"]
         if not 1 <= len(prompts) <= batch_size or max(map(len, prompts)) + steps > context:
             raise ValueError("TRT batch exceeds the configured limits")
         tracker, transfers = BatchTracker(prompts), []
         decode_events = []
         before = time.perf_counter()
-        active_batch = (tracker, destinations, transfers, decode_events, before)
+        active_batch = (tracker, destinations, transfers, decode_events, before, writer_only, case.get("verify_kv", False))
         try:
             output = llm.generate(prompts, SamplingParams(max_tokens=steps, temperature=0, ignore_eos=True,
                                                           detokenize=False), use_tqdm=False)
@@ -493,6 +503,9 @@ try:
             sample = item.outputs[0]
             if list(item.prompt_token_ids) != expected or len(sample.token_ids) != steps:
                 raise RuntimeError("TRT batch returned unexpected prompt IDs or output length")
+            # Prefix modes generate their first user-visible token in llama.cpp.
+            if prefix:
+                continue
             tokens.append(list(sample.token_ids))
             metrics = getattr(sample, "request_perf_metrics", None)
             timings = getattr(metrics, "timing_metrics", None)
@@ -504,6 +517,8 @@ try:
         if destinations is not None and sorted(slot for item in transfers for slot in item["slots"]) != list(range(len(prompts))):
             raise RuntimeError("Not all TRT batch slots were transferred once")
         return {**report, "engine_total_ms": elapsed_ms, "output_tokens": tokens, "first_tokens_ms": first_times,
+                "trt_prompt_tokens": sum(map(len, prompts)), "trt_layers_per_forward": writer_count if writer_only else count,
+                "trt_internal_tokens_per_request": steps if prefix else 0,
                 "decode_only_cuda_ms": sum(start.elapsed_time(end) for start, end, _ in decode_events),
                 "decode_only_tokens": sum(count for _, _, count in decode_events),
                 "transfers": transfers}
@@ -669,18 +684,19 @@ try:
                 if command == "QUIT":
                     break
                 if batch_mode:
-                    if command not in ("BATCH_NATIVE", "BATCH_PREFILL"):
+                    if command not in ("BATCH_NATIVE", "BATCH_PREFILL", "BATCH_PREFILL_PREFIX", "BATCH_PREFILL_KV"):
                         raise ValueError(f"Unknown resident batch command: {command}")
                     case = json.loads((control / "batch_case.json").read_text())
-                    if command == "BATCH_PREFILL":
+                    if command != "BATCH_NATIVE":
                         if native_batch_only:
                             raise ValueError("KV transfer requires the resident llama.cpp worker")
-                        paths = [(control / f"slot-{slot}" / "receive.bin", n)
+                        prefix = command != "BATCH_PREFILL"
+                        paths = [(control / f"slot-{slot}" / "receive.bin", n - int(prefix))
                                  for slot, n in enumerate(case["lengths"])]
                         start = time.perf_counter()
                         with open_receive_plans(dev, paths, TARGET_FORMATS["fp16"]) as destinations:
                             opened = (time.perf_counter() - start) * 1000
-                            report = run_batch(case, destinations)
+                            report = run_batch(case, destinations, prefix=prefix, writer_only=command == "BATCH_PREFILL_KV")
                             closing = time.perf_counter()
                         report["ipc_map_ms"] = opened + (time.perf_counter() - closing) * 1000
                     else:
