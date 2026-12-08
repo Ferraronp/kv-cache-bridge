@@ -215,7 +215,7 @@ def run_size(run, model, env, size, steps, vram, append, *, hybrid=None, tail_on
                 if llama is not None:
                     llama("BATCH_DONE", "BATCH_NATIVE")
                     verify_tail_boundary(run, trt, llama, directory, size, steps, vram)
-                pipelines = ("trt",) if native_only else TAIL_PIPELINES if tail_only else (*PIPELINES, *TAIL_PIPELINES)
+                pipelines = ("trt",) if native_only else TAIL_PIPELINES if tail_only else (*TAIL_PIPELINES, *PIPELINES)
                 for label, lengths in cases:
                     for repeat in range(cfg.repeats):
                         order = pipelines if repeat % 2 == 0 else tuple(reversed(pipelines))
@@ -226,12 +226,15 @@ def run_size(run, model, env, size, steps, vram, append, *, hybrid=None, tail_on
                             row = timed_pipeline(pipeline, trt, llama, directory, lengths, steps, vram)
                             row.update(batch_size=size, lengths=lengths, workload=label,
                                        repeat=repeat + 1, generation_steps=steps)
-                            row["batch_verified"] = False
                             try:
                                 check_trt_batch(row)
+                            except RuntimeError as exc:
+                                row["batch_verified"] = False
+                                row["batch_verification_error"] = str(exc)
+                                print(f"  {exc}", flush=True)
+                            else:
                                 row["batch_verified"] = True
-                            finally:
-                                append(row)
+                            append(row)
                             if pipeline != "llama":
                                 print(f"  TRT queued={row['queue_arrivals']}, first prefill={row['first_context_batch']}, "
                                       f"peak prefill={row['max_context_batch']}, {pipeline} peak decode={row['max_decode_batch']}",
@@ -360,6 +363,7 @@ def main():
         hybrid = models, cuda, uuid
     rows, errors = [], {}
     tail = []
+    batch_errors = []
     log = run.output / "measurements.jsonl"
 
     def append(row):
@@ -376,16 +380,21 @@ def main():
                 print(f"Batch {size} failed: {exc}", flush=True)
             summary = summarize(rows)
             tail = tail_comparisons(rows, summary)
+            batch_errors = [
+                {key: row[key] for key in ("batch_size", "workload", "pipeline", "repeat", "batch_verification_error")}
+                for row in rows if "batch_verification_error" in row
+            ]
             run.json("summary.json", {"batch_sizes": sizes, "trt_only": args.trt_only,
                                       "tail_only": args.tail_only, "lengths": lengths,
                                       "kv_pool_fraction": args.kv_pool_fraction, "rows": summary,
-                                      "comparison": comparisons(summary), "tail_comparison": tail, "errors": errors})
+                                      "comparison": comparisons(summary), "tail_comparison": tail,
+                                      "batch_errors": batch_errors, "errors": errors})
     print(f"Summary: {run.output / 'summary.json'}", flush=True)
     mismatches = [(row["batch_size"], row["workload"]) for row in tail
                   if not (row["output_tokens_match"] and row["prefill_shapes_match"])]
     if mismatches:
         print(f"Tail A/B greedy outputs or prefill schedules differ for: {mismatches}", flush=True)
-    return 2 if errors or mismatches else 0
+    return 2 if errors or batch_errors or mismatches else 0
 
 
 if __name__ == "__main__":
