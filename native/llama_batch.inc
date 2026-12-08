@@ -137,6 +137,7 @@ void run_batch(llama_context * ctx, const llama_vocab * vocab, const Path & dir,
             first_logits.close();
             require(first_logits.good(), "Could not write all first-token logits");
         }
+        std::cout << "BATCH_FIRST" << std::endl;
     }
     for (int step = 1; step < steps; ++step) {
         batch.value.n_tokens = 0;

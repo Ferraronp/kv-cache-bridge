@@ -100,8 +100,9 @@ def timed_pipeline(pipeline, trt, llama, directory, lengths, steps, vram, *, ver
         source = read_json(directory / "trt_batch.json")
         if prefix:
             expected_layers = 24 if pipeline == "hybrid-kv-only" else 42
-            if source["output_tokens"] or source["trt_layers_per_forward"] != expected_layers:
-                raise RuntimeError("TRT prefix worker returned a seed or used the wrong number of Gemma4 layers")
+            if (source["output_tokens"] or source["max_decode_batch"]
+                    or source["trt_layers_per_forward"] != expected_layers):
+                raise RuntimeError("TRT prefix worker returned a seed, ran decode, or used the wrong layer count")
             command = "BATCH_CHECK_PREFIX" if verify_io else "BATCH_DECODE_PREFIX"
         else:
             check_output(source, lengths, 1)
@@ -111,9 +112,18 @@ def timed_pipeline(pipeline, trt, llama, directory, lengths, steps, vram, *, ver
                     control.seek(8)  # KVC3 magic followed by prompt length.
                     control.write(struct.pack("<I", seed))
             command = "BATCH_DECODE"
-        decode_submit_ms = (perf_counter() - start) * 1000
-        llama("BATCH_DONE", command)
+        if prefix:
+            llama("BATCH_FIRST", command)
+            first_timing = {"batch_ttft_ms": (perf_counter() - start) * 1000}
+            llama("BATCH_DONE")
+        else:
+            decode_submit_ms = (perf_counter() - start) * 1000
+            llama("BATCH_DONE", command)
         target = read_json(directory / "llama_batch.json")
+        if not prefix:
+            first_timing = {
+                "first_llama_tokens_after_submit_ms": [decode_submit_ms + value for value in target["first_tokens_ms"]]
+            }
         transferred = sum(frame["payload_bytes"] for frame in source["transfers"])
         imported = tuple(n - int(prefix) for n in lengths)
         expected = sum(export_layout(n)[1] for n in imported)
@@ -131,8 +141,8 @@ def timed_pipeline(pipeline, trt, llama, directory, lengths, steps, vram, *, ver
                **{key: source[key] for key in ("first_context_batch", "queue_arrivals", "kv_pool",
                                               "trt_prompt_tokens", "trt_layers_per_forward",
                                               "trt_internal_tokens_per_request") if key in source},
+               **first_timing,
                "trt_first_tokens_ms": source["first_tokens_ms"], "context_ready_ms": source["context_ready_ms"],
-               "first_llama_tokens_after_submit_ms": [decode_submit_ms + value for value in target["first_tokens_ms"]],
                "plan_ms": float(plan_ms), "ipc_map_ms": source["ipc_map_ms"], "transfers": source["transfers"],
                "handoff_ms": float(plan_ms) + source["ipc_map_ms"] + sum(x["handoff_ms"] for x in source["transfers"]),
                "handoff_cuda_ms": sum(x["cuda_event_ms"] for x in source["transfers"])}
@@ -216,9 +226,9 @@ def run_size(run, model, env, size, steps, vram, append, *, hybrid=None, tail_on
                     llama("BATCH_DONE", "BATCH_NATIVE")
                     verify_tail_boundary(run, trt, llama, directory, size, steps, vram)
                 pipelines = ("trt",) if native_only else TAIL_PIPELINES if tail_only else (*TAIL_PIPELINES, *PIPELINES)
-                for label, lengths in cases:
+                for case_index, (label, lengths) in enumerate(cases):
                     for repeat in range(cfg.repeats):
-                        order = pipelines if repeat % 2 == 0 else tuple(reversed(pipelines))
+                        order = pipelines if (case_index + repeat) % 2 == 0 else tuple(reversed(pipelines))
                         for pipeline in order:
                             configure_case(directory, lengths, repeat * size, steps, llama_slots=not native_only,
                                            prefix=pipeline in TAIL_PIPELINES)
@@ -251,7 +261,7 @@ def summarize(rows):
         result = {"batch_size": size, "workload": label, "pipeline": pipeline,
                   "lengths": samples[0]["lengths"], "samples": len(samples)}
         for metric in ("total_ms", "prefill_ms", "prefill_cuda_ms", "prefill_tokens_s", "decode_ms",
-                       "handoff_ms", "handoff_cuda_ms", "first_llama_tokens_after_submit_ms",
+                       "handoff_ms", "handoff_cuda_ms", "batch_ttft_ms", "first_llama_tokens_after_submit_ms",
                        "decode_only_cuda_ms", "decode_only_tokens", "requests_s"):
             if metric in samples[0]:
                 values = [max(row[metric]) if isinstance(row[metric], list) else row[metric] for row in samples]
@@ -287,35 +297,45 @@ def comparisons(summary):
     return results
 
 
-def tail_comparisons(rows, summary):
-    def prefill_shape(row):
-        return [sorted(frame["chunk_tokens"]) for frame in row["prefill_forwards"]]
+def tail_comparisons(rows):
+    def prefill_schedule(row):
+        return [frame["request_spans"] for frame in row["prefill_forwards"]]
 
     pairs = {}
+    native = {}
     for row in rows:
-        if row["pipeline"] in TAIL_PIPELINES and row["batch_verified"]:
-            key = row["batch_size"], row["workload"]
+        if not row["batch_verified"]:
+            continue
+        key = row["batch_size"], row["workload"]
+        if row["pipeline"] in TAIL_PIPELINES:
             pairs.setdefault(key, {}).setdefault(row["repeat"], {})[row["pipeline"]] = row
+        elif row["pipeline"] == "llama":
+            native[key, row["repeat"]] = row
     result = []
     for (size, workload), repeats in pairs.items():
         completed = [tuple(pair[name] for name in TAIL_PIPELINES) for pair in repeats.values()
                      if all(name in pair for name in TAIL_PIPELINES)]
         if not completed:
             continue
-        result.append({
+        tokens_match = [a["output_tokens"] == b["output_tokens"] for a, b in completed]
+        schedules_match = [prefill_schedule(a) == prefill_schedule(b) for a, b in completed]
+        valid = [(a, b) for (a, b), tokens, schedule in zip(completed, tokens_match, schedules_match, strict=True)
+                 if tokens and schedule]
+        comparison = {
             "batch_size": size, "workload": workload, "pairs": len(completed),
-            "output_tokens_match": all(a["output_tokens"] == b["output_tokens"] for a, b in completed),
-            "prefill_shapes_match": all(prefill_shape(a) == prefill_shape(b) for a, b in completed),
-            "prefill_speedup": median(a["prefill_ms"] / b["prefill_ms"] for a, b in completed),
-            "prefill_cuda_speedup": median(a["prefill_cuda_ms"] / b["prefill_cuda_ms"] for a, b in completed),
-            "total_speedup": median(a["total_ms"] / b["total_ms"] for a, b in completed),
-            "ttft_speedup": median(max(a["first_llama_tokens_after_submit_ms"]) /
-                                   max(b["first_llama_tokens_after_submit_ms"]) for a, b in completed),
-        })
-        llama = next((row for row in summary if row["pipeline"] == "llama" and row["batch_size"] == size
-                      and row["workload"] == workload and all(row["batch_verified"])), None)
-        if llama is not None:
-            result[-1]["kv_only_vs_llama_total_speedup"] = llama["total_ms"] / median(b["total_ms"] for _, b in completed)
+            "valid_pairs": len(valid), "output_tokens_match": all(tokens_match),
+            "prefill_schedule_match": all(schedules_match),
+        }
+        if valid:
+            for key, metric in (("prefill_speedup", "prefill_ms"), ("prefill_cuda_speedup", "prefill_cuda_ms"),
+                                ("total_speedup", "total_ms"), ("ttft_speedup", "batch_ttft_ms")):
+                comparison[key] = median(a[metric] / b[metric] for a, b in valid)
+            key = size, workload
+            llama_ratios = [native[key, b["repeat"]]["total_ms"] / b["total_ms"] for _, b in valid
+                            if (key, b["repeat"]) in native]
+            if llama_ratios:
+                comparison["kv_only_vs_llama_total_speedup"] = median(llama_ratios)
+        result.append(comparison)
     return result
 
 
@@ -379,7 +399,7 @@ def main():
                 errors[str(size)] = str(exc)
                 print(f"Batch {size} failed: {exc}", flush=True)
             summary = summarize(rows)
-            tail = tail_comparisons(rows, summary)
+            tail = tail_comparisons(rows)
             batch_errors = [
                 {key: row[key] for key in ("batch_size", "workload", "pipeline", "repeat", "batch_verification_error")}
                 for row in rows if "batch_verification_error" in row
@@ -391,7 +411,7 @@ def main():
                                       "batch_errors": batch_errors, "errors": errors})
     print(f"Summary: {run.output / 'summary.json'}", flush=True)
     mismatches = [(row["batch_size"], row["workload"]) for row in tail
-                  if not (row["output_tokens_match"] and row["prefill_shapes_match"])]
+                  if not (row["output_tokens_match"] and row["prefill_schedule_match"])]
     if mismatches:
         print(f"Tail A/B greedy outputs or prefill schedules differ for: {mismatches}", flush=True)
     return 2 if errors or batch_errors or mismatches else 0

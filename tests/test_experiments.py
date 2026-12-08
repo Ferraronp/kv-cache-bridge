@@ -86,6 +86,8 @@ class ExperimentsTest(unittest.TestCase):
         self.assertEqual(done, [(0, 3), (1, 19)])
         self.assertEqual(tracker.report()["max_context_batch"], 2)
         self.assertEqual(tracker.report()["prefill_cuda_ms"], 7.0)
+        self.assertEqual([frame["request_spans"] for frame in tracker.report()["prefill_forwards"]],
+                         [[[1, 0, 64], [0, 0, 64]], [[0, 64, 82], [1, 64, 112]]])
         self.assertEqual(len({tuple(ids[:64]) for ids in batch_prompts((82,) * 8, 8)}), 8)
 
     def test_batch_check_rejects_serial_context_and_decode(self):
@@ -272,19 +274,23 @@ class ExperimentsTest(unittest.TestCase):
                 layers = 24 if this_pipeline == "hybrid-kv-only" else 42
                 save_json(root / "trt_batch.json", {
                     "output_tokens": [], "prefill_ms": layers, "prefill_cuda_ms": layers,
-                    "max_context_batch": 2, "first_context_batch": 2, "queue_arrivals": 2, "prefill_forwards": [],
+                    "max_context_batch": 2, "first_context_batch": 2, "queue_arrivals": 2, "max_decode_batch": 0,
+                    "prefill_forwards": [{"request_spans": [[0, 0, 512], [1, 0, 512]]}],
                     "first_tokens_ms": [], "context_ready_ms": [3, 4], "ipc_map_ms": 1,
                     "trt_prompt_tokens": sum(imported), "trt_layers_per_forward": layers,
                     "transfers": [{"payload_bytes": payload, "handoff_ms": 1, "cuda_event_ms": .5}],
                 })
 
-            def llama(expected, cmd):
-                calls.append(cmd)
+            def llama(expected, cmd=None):
+                calls.append(cmd or expected)
                 if cmd == "CLEAR":
                     return []
                 if cmd == "BATCH_PLAN":
                     return ["1"]
-                self.assertEqual((expected, cmd), ("BATCH_DONE", "BATCH_DECODE_PREFIX"))
+                if expected == "BATCH_FIRST":
+                    self.assertEqual(cmd, "BATCH_DECODE_PREFIX")
+                    return []
+                self.assertEqual((expected, cmd), ("BATCH_DONE", None))
                 save_json(root / "llama_batch.json", {
                     "output_tokens": [[15, 16], [25, 26]], "prompt_tokens_reused": sum(imported),
                     "prompt_tokens_recomputed": 0, "last_prompt_tokens_evaluated": 2, "transfer_payload_bytes": payload,
@@ -293,17 +299,30 @@ class ExperimentsTest(unittest.TestCase):
 
             for pipeline in batch_bench.TAIL_PIPELINES:
                 batch_bench.configure_case(root, lengths, 0, 2, prefix=True)
-                row = batch_bench.timed_pipeline(pipeline, trt, llama, root, lengths, 2, vram)
+                with patch.object(batch_bench, "perf_counter", side_effect=[0.0, 0.015, 0.020, 0.025]):
+                    row = batch_bench.timed_pipeline(pipeline, trt, llama, root, lengths, 2, vram)
+                self.assertEqual(row["batch_ttft_ms"], 15.0)
                 rows.append({**row, "batch_size": 2, "workload": "mixed", "repeat": 1, "batch_verified": True,
                              "lengths": lengths})
-            self.assertEqual(calls, ["CLEAR", "BATCH_PLAN", "BATCH_PREFILL_PREFIX", "BATCH_DECODE_PREFIX",
-                                     "CLEAR", "BATCH_PLAN", "BATCH_PREFILL_KV", "BATCH_DECODE_PREFIX"])
+            self.assertEqual(calls, ["CLEAR", "BATCH_PLAN", "BATCH_PREFILL_PREFIX", "BATCH_DECODE_PREFIX", "BATCH_DONE",
+                                     "CLEAR", "BATCH_PLAN", "BATCH_PREFILL_KV", "BATCH_DECODE_PREFIX", "BATCH_DONE"])
             rows.append({**rows[1], "repeat": 2, "output_tokens": [[40], [41]]})
-            comparison, = batch_bench.tail_comparisons(rows, batch_bench.summarize(rows))
+            comparison, = batch_bench.tail_comparisons(rows)
             self.assertEqual(comparison["prefill_speedup"], 42 / 24)
             self.assertEqual(comparison["pairs"], 1)
             self.assertTrue(comparison["output_tokens_match"])
-            self.assertTrue(comparison["prefill_shapes_match"])
+            self.assertTrue(comparison["prefill_schedule_match"])
+            self.assertEqual(comparison["ttft_speedup"], 1)
+
+    def test_tail_comparison_excludes_equal_shape_with_different_positions(self):
+        a = {"pipeline": "hybrid-full-prefix", "batch_size": 2, "workload": "mixed", "repeat": 1,
+             "batch_verified": True, "output_tokens": [[15], [25]],
+             "prefill_forwards": [{"request_spans": [[1, 512, 1024]]}]}
+        b = {**a, "pipeline": "hybrid-kv-only", "prefill_forwards": [{"request_spans": [[1, 0, 512]]}]}
+        comparison, = batch_bench.tail_comparisons([a, b])
+        self.assertEqual(comparison["valid_pairs"], 0)
+        self.assertFalse(comparison["prefill_schedule_match"])
+        self.assertNotIn("ttft_speedup", comparison)
 
     def test_untimed_tail_check_records_kv_and_logits_mismatches(self):
         with TemporaryDirectory() as tmp:

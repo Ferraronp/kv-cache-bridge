@@ -28,6 +28,7 @@ class BatchTracker:
             raise RuntimeError("TRT batch metadata does not match its flattened context tensors")
         offset = 0
         complete = []
+        spans = []
         for request_id, count in zip(request_ids, lengths, strict=True):
             if count < 1:
                 raise RuntimeError("Empty context chunk in TRT batch")
@@ -46,11 +47,13 @@ class BatchTracker:
                     or positions[offset:offset + count] != list(range(start, stop))):
                 raise RuntimeError(f"TRT batch context or positions differ for slot {slot}")
             self.positions[slot] = stop
+            spans.append([slot, start, stop])
             offset += count
             if stop == len(self.prompts[slot]):
                 self.completions[slot] = ready_ms
                 complete.append((slot, request_id))
-        self.forwards.append({"context_requests": len(lengths), "chunk_tokens": lengths, "cuda_ms": elapsed_ms})
+        self.forwards.append({"context_requests": len(lengths), "chunk_tokens": lengths,
+                              "request_spans": spans, "cuda_ms": elapsed_ms})
         return complete
 
     def report(self):
