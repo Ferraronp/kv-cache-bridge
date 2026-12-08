@@ -13,7 +13,7 @@ from unittest.mock import patch
 from colab_t4 import batch_bench, experiments, prefill_smoke, trt_runtime
 from colab_t4.batch_layout import BatchTracker, batch_prompts
 from colab_t4.batch_scheduler import install_batch_geometry
-from colab_t4.kv_writer_forward import write_prompt_kv
+from colab_t4.kv_writer_forward import tail_rows, write_prompt_kv
 from colab_t4.bench_layout import TYPE, plan
 from colab_t4.config import Config, Run
 from colab_t4.experiment_assets import reuse_trt_checkpoint
@@ -76,6 +76,49 @@ class Memory:
 
 
 class ExperimentsTest(unittest.TestCase):
+    def test_batch_pipeline_selection_and_pruned_only_worker(self):
+        self.assertEqual(batch_bench.parse_pipelines("trt-pruned, hybrid-kv-only"),
+                         ("trt-pruned", "hybrid-kv-only"))
+        self.assertEqual(set(batch_bench.parse_pipelines("all")),
+                         {"trt", "trt-pruned", "llama", "hybrid", "hybrid-full-prefix", "hybrid-kv-only"})
+        for invalid in ("", "trt,trt", "unknown"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                batch_bench.parse_pipelines(invalid)
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run = Run(Config(lengths=(1024,), repeats=1), root, (8, 9))
+            calls, rows = [], []
+
+            @contextmanager
+            def worker(args, *_args, **_kwargs):
+                self.assertIn("colab_t4.trt_batch", args)
+                controls = json.loads(args[-1].read_text())
+                self.assertTrue(controls["native_batch_only"])
+                directory = Path(controls["control"])
+                def receive(expected, command=None):
+                    calls.append(command or expected)
+                    if command:
+                        case = json.loads((directory / "batch_case.json").read_text())
+                        save_json(directory / "trt_batch.json", {
+                            "output_tokens": [[5] * case["steps"] for _ in case["lengths"]], "prefill_ms": 10,
+                            "queue_arrivals": 2, "first_context_batch": 2, "max_context_batch": 2, "max_decode_batch": 2,
+                        })
+                yield receive
+
+            with patch.object(batch_bench, "llama_worker", side_effect=worker):
+                batch_bench.run_size(run, root / "model", {}, 2, 4, SimpleNamespace(peak=lambda *_: {}),
+                                     rows.append, pipelines=("trt-pruned",), uniform_only=True)
+            self.assertEqual(calls, ["READY", "BATCH_NATIVE_PRUNED", "BATCH_NATIVE_PRUNED"])
+            self.assertEqual([row["pipeline"] for row in rows], ["trt-pruned"])
+            self.assertTrue(rows[0]["batch_verified"])
+
+    def test_pruned_trt_keeps_only_final_prompt_and_active_decode_rows(self):
+        self.assertEqual(tail_rows([512, 511, 1, 1], [False, True], 2), ([1, 2, 3], [1022, 1023, 1024]))
+        self.assertEqual(tail_rows([512, 512], [False, False], 2), ([], []))
+        with self.assertRaisesRegex(RuntimeError, "chunk metadata"):
+            tail_rows([512, 512], [False], 2)
+
     def test_hybrid_compares_only_matching_verified_native_repeats(self):
         defaults = {"batch_size": 4, "workload": "1024", "lengths": [1024] * 4, "generation_steps": 4,
                     "batch_verified": True}
@@ -89,6 +132,14 @@ class ExperimentsTest(unittest.TestCase):
         self.assertEqual(comparison["total_ms"], {"trt": 150, "llama": 200, "hybrid-kv-only": 102.5})
         self.assertEqual(comparison["vs_fastest_native_speedup"], (1.25 + .8) / 2)
         self.assertEqual(comparison["repeats_faster_than_both"], 1)
+
+        only_pruned_and_hybrid = [
+            {**defaults, "repeat": 1, "pipeline": pipeline, "total_ms": total_ms}
+            for pipeline, total_ms in (("trt-pruned", 100), ("hybrid-kv-only", 80))
+        ]
+        partial, = batch_bench.hybrid_comparisons(only_pruned_and_hybrid)
+        self.assertEqual(partial["vs_trt_pruned_speedup"], 1.25)
+        self.assertNotIn("vs_fastest_native_speedup", partial)
 
     def test_batch_scheduler_decouples_vanilla_page_size_and_forward_budget(self):
         class Creator:

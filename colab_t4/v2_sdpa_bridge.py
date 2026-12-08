@@ -155,9 +155,21 @@ def v2_sdpa_forward(self, q, k, v, metadata, forward_args, *, use_fresh_kv=False
         if window < 1:
             raise ValueError(f"Invalid sliding window {window}")
 
-    for rid, nq, past in zip(req_ids, lengths_q, past_lens):
+    tail_slots = getattr(metadata, "kv_bridge_tail_slots", None)
+    if tail_slots is not None and k is not None:
+        raise RuntimeError("Pruned queries are only valid in read-only KV-shared layers")
+    requests = zip(req_ids, lengths_q, past_lens, strict=True)
+    if tail_slots is not None:
+        requests = ((req_ids[slot], lengths_q[slot], past_lens[slot]) for slot in tail_slots)
+
+    for rid, nq, past in requests:
         if nq < 1 or past < 0:
             raise RuntimeError(f"Unsupported warmup/empty request nq={nq}, past={past}")
+        full_nq = nq
+        if tail_slots is not None:
+            # Keep the final absolute query position and all its usable K/V.
+            past += nq - 1
+            nq = 1
         part_q = q[q_offset:q_offset+nq].reshape(nq, self.num_heads, self.head_dim)
         ids = _page_ids(manager, rid, index)
         if k is not None:
@@ -183,7 +195,7 @@ def v2_sdpa_forward(self, q, k, v, metadata, forward_args, *, use_fresh_kv=False
                                      start=first_key)
             if fp8:
                 key, value = (x.view(buffer.dtype).to(part_q.dtype) for x in (key, value))
-        if nq == 1 and not (torch.isfinite(key).all() and torch.isfinite(value).all()):
+        if full_nq == 1 and not (torch.isfinite(key).all() and torch.isfinite(value).all()):
             raise RuntimeError(f"Layer {index}: nonfinite KV after page read")
         if key.dtype != part_q.dtype or value.dtype != part_q.dtype:
             raise RuntimeError(f"Layer {index}: dtype mismatch Q={part_q.dtype}, KV={key.dtype}")
@@ -200,7 +212,11 @@ def v2_sdpa_forward(self, q, k, v, metadata, forward_args, *, use_fresh_kv=False
             repeat = self.num_heads // self.num_kv_heads
             k4 = key.transpose(0, 1).unsqueeze(0).repeat_interleave(repeat, dim=1)
             v4 = value.transpose(0, 1).unsqueeze(0).repeat_interleave(repeat, dim=1)
-            mask = attention_mask(q.device, nq, past, first_key, window, cache=nq > 1)
+            # With one query at the end of a cropped causal window every
+            # loaded key is visible. Avoid an unnecessary attention mask.
+            mask = None
+            if tail_slots is None:
+                mask = attention_mask(q.device, nq, past, first_key, window, cache=nq > 1)
             with sdpa_kernel(backends=[_sdpa_backend(nq)]):
                 result = F.scaled_dot_product_attention(q4, k4, v4, attn_mask=mask, scale=scale)
             result = result.squeeze(0).transpose(0, 1)
@@ -382,6 +398,19 @@ if __name__ == '__main__':
         shared=v2_sdpa_forward(mod,qb,None,None,meta,cfg,use_fresh_kv=True)
         torch.testing.assert_close(before,m2.buffers[0],rtol=0,atol=0)
     assert shared.shape==actual.shape
+    # A mixed forward retains the last prompt query of slot 1 and the decode
+    # query of slot 2. Slot 0 is intermediate and contributes no tail query.
+    for window in (None, 4):
+        mixed = SimpleNamespace(kv_cache_manager=m2, request_ids=["pending", "prefill", "decode"],
+                                seq_lens=[3, 6, 1],
+                                kv_cache_params=SimpleNamespace(num_cached_tokens_per_seq=[0, 3, 9]))
+        attn = SimpleNamespace(attention_mask="CAUSAL", attention_window_size=window)
+        dense = v2_sdpa_forward(mod, qb, None, None, mixed, attn)
+        mixed.kv_bridge_tail_slots = [1, 2]
+        pruned = v2_sdpa_forward(mod, qb[[8, 9]], None, None, mixed, attn)
+        torch.testing.assert_close(pruned, dense[[8, 9]], rtol=0.002, atol=0.002)
+    torch.testing.assert_close(before, m2.buffers[0], rtol=0, atol=0)
+    print("✓ CPU pruned shared attention: retained final prefill/decode queries, global and SWA KV", flush=True)
     # One-token decode into the same logical/physical pool.
     meta.seq_lens=[1]
     meta.kv_cache_params.num_cached_tokens_per_seq=[10]

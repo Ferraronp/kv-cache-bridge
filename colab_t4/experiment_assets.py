@@ -54,18 +54,23 @@ def reuse_trt_checkpoint(run, trt=None):
     return trt.resolve()
 
 
-def reuse_models(run, trt=None, gguf=None):
-    trt = reuse_trt_checkpoint(run, trt)
+def reuse_gguf(run, gguf=None):
     if gguf is None:
         candidates = [p for p in (run.config.cache_dir / "gguf").glob(f"*/{GGUF_FILENAME}") if p.is_file()]
         gguf = max(candidates, key=lambda p: p.stat().st_mtime, default=None)
     if gguf is None or not gguf.is_file():
         raise FileNotFoundError("Cached GGUF missing. Pass --gguf with an existing file.")
-    text = read_json(trt / "config.json")
-    text = text.get("text_config") or text
     with gguf.open("rb") as file:
         if file.read(4) != b"GGUF" or gguf.stat().st_size < 512 * 1024**2:
             raise ValueError("Existing GGUF is incomplete")
+    return gguf.resolve()
+
+
+def reuse_models(run, trt=None, gguf=None):
+    trt = reuse_trt_checkpoint(run, trt)
+    gguf = reuse_gguf(run, gguf)
+    text = read_json(trt / "config.json")
+    text = text.get("text_config") or text
     run.json("models.json", {"trt": str(trt), "gguf": str(gguf.resolve()),
                             "gguf_bytes": gguf.stat().st_size,
                             "trt_max_position_embeddings": text.get("max_position_embeddings")})
