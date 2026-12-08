@@ -433,6 +433,7 @@ def main():
     selection.add_argument("--pipelines", help="Comma-separated pipelines, or all: " + ", ".join(ALL_PIPELINES))
     selection.add_argument("--trt-only", action="store_true", help="Check homogeneous 1024-token batches on TRT alone")
     selection.add_argument("--tail-only", action="store_true", help="Run the two prefix pipelines without the baselines")
+    parser.add_argument("--no-mixed", action="store_true", help="Skip the mixed-length workload")
     parser.add_argument("--kv-pool-fraction", type=float, default=0.25)
     args = parser.parse_args()
     try:
@@ -490,7 +491,7 @@ def main():
         for size in sizes:
             try:
                 run_size(run, model, env, size, args.tokens, vram, append, pipelines=pipelines,
-                         llama_runtime=llama_runtime, uniform_only=args.trt_only)
+                         llama_runtime=llama_runtime, uniform_only=args.no_mixed or args.trt_only)
             except Exception as exc:
                 errors[str(size)] = str(exc)
                 print(f"Batch {size} failed: {exc}", flush=True)
@@ -503,6 +504,7 @@ def main():
             ]
             run.json("summary.json", {"batch_sizes": sizes, "trt_only": args.trt_only,
                                       "tail_only": args.tail_only, "pipelines": pipelines, "lengths": lengths,
+                                      "include_mixed": not (args.trt_only or args.no_mixed),
                                       "kv_pool_fraction": args.kv_pool_fraction, "rows": summary,
                                       "comparison": comparisons(summary), "tail_comparison": tail,
                                       "trt_prune_comparison": trt_prune,

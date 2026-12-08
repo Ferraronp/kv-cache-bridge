@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from colab_t4 import batch_bench, experiments, prefill_smoke, trt_runtime
 from colab_t4.batch_layout import BatchTracker, batch_prompts
-from colab_t4.batch_scheduler import install_batch_geometry
+from colab_t4.batch_scheduler import install_batch_cache_history, install_batch_geometry
 from colab_t4.kv_writer_forward import tail_rows, write_prompt_kv
 from colab_t4.bench_layout import TYPE, plan
 from colab_t4.config import Config, Run
@@ -171,6 +171,87 @@ class ExperimentsTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "page=1024"):
             Scheduler(ctx_chunk_config=("FCFS", 1024), kv_cache_manager=SimpleNamespace(tokens_per_block=1024),
                       max_num_tokens=1024, max_batch_size=2)
+
+    def test_long_batch_reuses_only_stale_sliding_window_pages(self):
+        from colab_t4.kv_layout import page_spans
+
+        page = 512
+
+        class Cache:
+            def __init__(self):
+                self.global_counts = [0] * 8
+                self.local_tables = [[] for _ in range(8)]
+                self.free = set(range(48))
+
+            def trim_to_history(self, req, history):
+                table = self.local_tables[req.py_request_id]
+                for block in range(max(0, history + 1 - page) // page):
+                    if table[block] >= 0:
+                        self.free.add(table[block])
+                        table[block] = -1
+                return True
+
+            def resize_context(self, req, tokens, history_length=None):
+                slot = req.py_request_id
+                table = self.local_tables[slot]
+                blocks = (req.context_current_position + tokens + page - 1) // page
+                needed = blocks - len(table)
+                if needed > len(self.free):
+                    return False
+                table.extend(self.free.pop() for _ in range(needed))
+                self.global_counts[slot] = blocks
+                return True
+
+            def get_kv_cache_stats(self):
+                return SimpleNamespace(free_num_blocks=72 - sum(self.global_counts) + len(self.free),
+                                       max_num_blocks=120, num_free_blocks_per_window_size={512: len(self.free)})
+
+        class Scheduler:
+            def __init__(self):
+                self.kv_cache_manager = Cache()
+
+            def schedule_request(self, active_requests, inflight_request_ids):
+                scheduled = []
+                for req in active_requests:
+                    chunk = min(req.context_remaining_length, page)
+                    if self.kv_cache_manager.resize_context(req, chunk):
+                        scheduled.append((req, chunk))
+                return SimpleNamespace(num_fitting_requests=len(scheduled), paused_requests=[], scheduled=scheduled)
+
+        def run_prompt(scheduler, prompt_length):
+            requests = [SimpleNamespace(py_request_id=i, context_current_position=0, prompt_len=prompt_length,
+                                        context_remaining_length=prompt_length, is_context_init_state=True)
+                        for i in range(8)]
+            for _ in range(8):
+                result = scheduler.schedule_request(requests, set())
+                if not result.scheduled:
+                    break
+                for req, chunk in result.scheduled:
+                    req.context_current_position += chunk
+                    req.context_remaining_length -= chunk
+            return requests
+
+        old = Scheduler()
+        self.assertEqual({r.context_current_position for r in run_prompt(old, 4096)}, {3072})
+        install_batch_cache_history(Cache, Scheduler, lambda: True)
+        for prompt_length in (4096, 4095):
+            with self.subTest(prompt_length=prompt_length):
+                scheduler = Scheduler()
+                self.assertEqual({r.context_current_position for r in run_prompt(scheduler, prompt_length)},
+                                 {prompt_length})
+                cache = scheduler.kv_cache_manager
+                self.assertEqual(cache.global_counts, [8] * 8)
+                self.assertEqual(len(cache.free), 32)
+                for table in cache.local_tables:
+                    # Both the final attention window and the hybrid export span are resident.
+                    self.assertEqual(table[:6], [-1] * 6)
+                    spans = page_spans(table, position_start(SWA[0], prompt_length), prompt_length, page, 48, SWA[0])
+                    self.assertEqual(sum(span[3] for span in spans), 512)
+
+        constrained = Scheduler()
+        constrained.kv_cache_manager.free.clear()
+        with self.assertRaisesRegex(RuntimeError, r"could not schedule.*\(0, 4096\).*512: 0"):
+            run_prompt(constrained, 4096)
 
     def test_batch_tracker_matches_interleaving_with_reordered_request_ids(self):
         prompts = batch_prompts((82, 112))

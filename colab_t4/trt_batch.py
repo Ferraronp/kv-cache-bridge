@@ -1,5 +1,6 @@
 """Measure TensorRT-LLM prefill and optionally export live KV pages."""
 from datetime import timedelta
+import faulthandler
 import hashlib
 import inspect
 import json
@@ -207,9 +208,11 @@ try:
         from tensorrt_llm._torch.pyexecutor.executor_request_queue import ExecutorRequestQueue
         from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
 
-        from .batch_scheduler import install_batch_geometry
+        from .batch_scheduler import install_batch_cache_history, install_batch_geometry
 
         status["batch_scheduler"] = install_batch_geometry(KvCacheCreator, KVCacheV2Scheduler, T512_CHUNK_TOKENS)
+        install_batch_cache_history(KVCacheManagerV2, KVCacheV2Scheduler, lambda: active_batch is not None)
+        status["batch_scheduler"]["trim_sliding_window_between_chunks"] = True
         fetch_requests = ExecutorRequestQueue.get_from_request_queue
 
         def fetch_batch(self, timeout=None):
@@ -458,6 +461,7 @@ try:
             pool = manager.get_kv_cache_stats()
             tracker.kv_pool = {"max_blocks": int(pool.max_num_blocks),
                                "free_blocks": int(pool.free_num_blocks),
+                               "free_blocks_by_window": dict(pool.num_free_blocks_per_window_size),
                                "tokens_per_block": int(pool.tokens_per_block),
                                "allocated_bytes": int(pool.allocated_bytes)}
         token_count = sum(lengths)
@@ -518,10 +522,12 @@ try:
         decode_events = []
         before = time.perf_counter()
         active_batch = (tracker, destinations, transfers, decode_events, before, writer_only, case.get("verify_kv", False))
+        faulthandler.dump_traceback_later(30)
         try:
             output = llm.generate(prompts, SamplingParams(max_tokens=steps, temperature=0, ignore_eos=True,
                                                           detokenize=False), use_tqdm=False)
         finally:
+            faulthandler.cancel_dump_traceback_later()
             active_batch = None
         elapsed_ms = (time.perf_counter() - before) * 1000
         tokens, first_times = [], []
@@ -719,6 +725,7 @@ try:
                                        "BATCH_PREFILL", "BATCH_PREFILL_PREFIX", "BATCH_PREFILL_KV"):
                         raise ValueError(f"Unknown resident batch command: {command}")
                     case = json.loads((control / "batch_case.json").read_text())
+                    print(f"[TRT batch] {command} lengths={case['lengths']}", flush=True)
                     if command.startswith("BATCH_PREFILL"):
                         if native_batch_only:
                             raise ValueError("KV transfer requires the resident llama.cpp worker")

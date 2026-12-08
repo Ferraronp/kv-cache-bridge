@@ -34,3 +34,35 @@ def install_batch_geometry(cache_creator_type, scheduler_type, chunk_tokens):
     cache_creator_type.__init__ = init_batch_cache
     scheduler_type.__init__ = init_batch_scheduler
     return geometry
+
+
+def install_batch_cache_history(manager_type, scheduler_type, batch_active):
+    resize_context = manager_type.resize_context
+    schedule_request = scheduler_type.schedule_request
+
+    def resize_batch_context(self, req, num_tokens, history_length=None):
+        # rc20 does not call update_context_resources from the executor. The
+        # request cursor marks the prefix already written by earlier forwards.
+        # Retire its stale sliding-window pages before reserving the new chunk.
+        if batch_active() and history_length is None and req.context_current_position > 0:
+            if not self.trim_to_history(req, req.context_current_position):
+                raise RuntimeError(f"TRT V2 failed to advance KV history for request {req.py_request_id} "
+                                   f"to {req.context_current_position} tokens")
+        return resize_context(self, req, num_tokens, history_length)
+
+    def schedule_batch(self, active_requests, inflight_request_ids):
+        result = schedule_request(self, active_requests, inflight_request_ids)
+        if (batch_active() and not inflight_request_ids and not result.num_fitting_requests
+                and not result.paused_requests):
+            pending = [(r.context_current_position, r.prompt_len) for r in active_requests
+                       if r.is_context_init_state and r.context_remaining_length > 0]
+            if pending and len(pending) == len(active_requests):
+                pool = self.kv_cache_manager.get_kv_cache_stats()
+                raise RuntimeError(f"TRT V2 could not schedule another prefill chunk. "
+                                   f"Context positions (processed, prompt): {pending}. "
+                                   f"KV pages free/total: {pool.free_num_blocks}/{pool.max_num_blocks}, "
+                                   f"free by attention window: {dict(pool.num_free_blocks_per_window_size)}")
+        return result
+
+    manager_type.resize_context = resize_batch_context
+    scheduler_type.schedule_request = schedule_batch

@@ -15,6 +15,7 @@ LENGTH_SET = "short"  # @param ["short", "1k-4k", "both"]
 HYBRID_PREFILL = "direct-kv"  # @param ["single-pass", "direct-kv", "chunked"]
 BATCH_SIZES = "1,2,4,8"  # @param {type:"string"}
 BATCH_LENGTHS = "1024,2048,4096"  # @param {type:"string"}
+BATCH_INCLUDE_MIXED = True  # @param {type:"boolean"}
 BATCH_REPEATS = 1  # @param {type:"integer"}
 BATCH_DECODE_TOKENS = 4  # @param {type:"integer"}
 BATCH_KV_POOL_FRACTION = 0.25  # @param {type:"number"}
@@ -60,6 +61,8 @@ if VARIANTS in ("batch-trt", "batch-ab"):
         args.append("--trt-only")
     else:
         args.extend(["--lengths", BATCH_LENGTHS, "--pipelines", BATCH_PIPELINES])
+        if not BATCH_INCLUDE_MIXED:
+            args.append("--no-mixed")
 else:
     args = [sys.executable, "-u", "-m", "colab_t4.prefill_smoke", "--variants", VARIANTS,
             "--length-set", LENGTH_SET, "--hybrid-prefill", HYBRID_PREFILL]
@@ -95,6 +98,8 @@ run_live(args, cwd=checkout)
 Colab по умолчанию запускает `batch-ab` с `BATCH_PIPELINES = "trt-pruned"` на размерах 1, 2, 4, 8 с однородными контекстами 1024, 2048 и 4096 токенов и смешанными батчами. Через запятую можно выбрать `trt`, `trt-pruned`, `llama`, `hybrid`, `hybrid-full-prefix` и `hybrid-kv-only`. Значение `"all"` запускает все шесть режимов. Движки выбираются по списку и загружаются по одному разу для каждого размера. TRT использует CPU PLE и общий бюджет контекстного forward в `512 × batch_size` токенов. Размер KV-страницы и шаг планировщика V2 заданы независимо от бюджета и равны 512. Планировщик получает все запросы вместе и выделяет не больше 512 токенов на запрос за forward. Эффективные параметры записываются в `batch-<size>-trt/run_status.json`. Гибрид переносит FP16 KV готовых последовательностей из живых страниц TRT напрямую в слоты llama.cpp.
 
 `trt-pruned` пишет KV для всех токенов промпта в слоях 0–23. В слоях 24–41 он оставляет последнюю позицию завершившегося промпта и позиции активного decode. Промежуточные чанки пропускают эти слои, когда ни одна последовательность в проходе ещё не готова к выдаче токена. Первый токен и весь дальнейший decode выполняет TRT. Выбор `"trt,trt-pruned"` добавляет сравнение `trt_prune_comparison`; ускорения считаются на совпавших расписаниях и выходных токенах. Счётчики `shared_tail_rows` и `shared_tail_full_rows` показывают фактическое и исходное число строк хвоста в контекстных проходах.
+
+Чтобы повторить только длинный батч, задай `BATCH_SIZES = "8"`, `BATCH_LENGTHS = "4096"`, `BATCH_INCLUDE_MIXED = False` и `BATCH_PIPELINES = "trt-pruned,hybrid-kv-only"`. TRT освобождает устаревшие страницы локального KV между чанками. Если планировщик не может взять следующий чанк, `batch-8-trt.log` покажет позиции запросов и остаток страниц по каждому окну attention.
 
 В `hybrid-full-prefix` TRT прогоняет первые `N−1` токенов через все 42 слоя. В `hybrid-kv-only` он считает тот же префикс через слои 0–23, без финальной нормализации и `lm_head`. Оба режима передают KV префикса и подают последний исходный токен в llama.cpp на позиции `N−1`. Первый токен ответа берётся из логитов этого вызова. Для завершения запроса PyExecutor требует один внутренний токен. В KV-only он получается из служебных нулевых логитов, и воркер исключает его из результата. PLE использует тот же расчёт, что и полный проход.
 
