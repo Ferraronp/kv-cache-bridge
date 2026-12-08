@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from colab_t4 import batch_bench, experiments, prefill_smoke, trt_runtime
 from colab_t4.batch_layout import BatchTracker, batch_prompts
+from colab_t4.batch_scheduler import install_batch_geometry
 from colab_t4.kv_writer_forward import write_prompt_kv
 from colab_t4.bench_layout import TYPE, plan
 from colab_t4.config import Config, Run
@@ -75,6 +76,37 @@ class Memory:
 
 
 class ExperimentsTest(unittest.TestCase):
+    def test_batch_scheduler_decouples_vanilla_page_size_and_forward_budget(self):
+        class Creator:
+            def __init__(self, *, tokens_per_block, max_num_tokens):
+                self.pool = SimpleNamespace(tokens_per_block=tokens_per_block)
+                self.max_num_tokens = max_num_tokens
+
+        class Scheduler:
+            def __init__(self, *, ctx_chunk_config, kv_cache_manager, max_num_tokens, max_batch_size):
+                self.chunk_unit_size = ctx_chunk_config[1]
+                self.max_context_length = max_num_tokens
+                self.page_tokens = kv_cache_manager.tokens_per_block
+
+        geometry = install_batch_geometry(Creator, Scheduler, 512)
+        for size in (1, 2, 4, 8):
+            with self.subTest(size=size):
+                budget = size * 512
+                # This is the geometry the rc20 VANILLA creator supplies.
+                creator = Creator(tokens_per_block=budget, max_num_tokens=budget)
+                scheduler = Scheduler(ctx_chunk_config=("FCFS", budget), kv_cache_manager=creator.pool,
+                                      max_num_tokens=budget, max_batch_size=size)
+                self.assertEqual((scheduler.page_tokens, scheduler.chunk_unit_size, scheduler.max_context_length),
+                                 (512, 512, 512))
+                self.assertEqual(creator.max_num_tokens, budget)
+                self.assertEqual(geometry["max_num_tokens"], budget)
+                self.assertEqual(geometry["original_chunk_unit_tokens"], budget)
+                self.assertEqual(geometry["original_kv_page_tokens"], budget)
+
+        with self.assertRaisesRegex(RuntimeError, "page=1024"):
+            Scheduler(ctx_chunk_config=("FCFS", 1024), kv_cache_manager=SimpleNamespace(tokens_per_block=1024),
+                      max_num_tokens=1024, max_batch_size=2)
+
     def test_batch_tracker_matches_interleaving_with_reordered_request_ids(self):
         prompts = batch_prompts((82, 112))
         tracker = BatchTracker(prompts)

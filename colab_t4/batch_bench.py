@@ -192,7 +192,7 @@ def run_size(run, model, env, size, steps, vram, append, *, hybrid=None, tail_on
         config = {
             "resident": True, "experiment": True, "source_format": "fp16",
             "native_batch_only": native_only,
-            "batch_size": size, "context": cfg.context, "control": directory.as_posix(),
+            "batch_size": size, "context": max(cfg.context, T512_CHUNK_TOKENS), "control": directory.as_posix(),
             "prefill_chunk_tokens": T512_CHUNK_TOKENS * size,
             "cases": [{"length": n} for n in sorted(probe_lengths)],
             "warm_seed": cfg.warm_seed, "warm_ids": WARM_IDS, "warm_steps": 0, "kv_pool_fraction": cfg.kv_pool_fraction,

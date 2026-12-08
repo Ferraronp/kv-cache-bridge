@@ -203,19 +203,14 @@ try:
     source_dtype = torch.float8_e4m3fn if source_format == "fp8" else torch.float16
     scheduler = {}
     if batch_mode:
+        from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
         from tensorrt_llm._torch.pyexecutor.executor_request_queue import ExecutorRequestQueue
         from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
 
-        init_scheduler = KVCacheV2Scheduler.__init__
-        fetch_requests = ExecutorRequestQueue.get_from_request_queue
+        from .batch_scheduler import install_batch_geometry
 
-        def init_batch_scheduler(self, *args, **kwargs):
-            init_scheduler(self, *args, **kwargs)
-            if not self.chunking_enabled or T512_CHUNK_TOKENS % self.chunk_unit_size:
-                raise RuntimeError("The TRT V2 scheduler cannot use 512-token chunks")
-            # V2 consumes the remaining token budget FCFS. Limit each request
-            # independently so there is room for every sequence in the batch.
-            self.max_context_length = T512_CHUNK_TOKENS
+        status["batch_scheduler"] = install_batch_geometry(KvCacheCreator, KVCacheV2Scheduler, T512_CHUNK_TOKENS)
+        fetch_requests = ExecutorRequestQueue.get_from_request_queue
 
         def fetch_batch(self, timeout=None):
             requests = fetch_requests(self, timeout)
@@ -234,7 +229,6 @@ try:
                     tracker.queue_arrivals = len(requests)
             return requests
 
-        KVCacheV2Scheduler.__init__ = init_batch_scheduler
         ExecutorRequestQueue.get_from_request_queue = fetch_batch
         scheduler = {
             "scheduler_config": SchedulerConfig(capacity_scheduler_policy="MAX_UTILIZATION"),
@@ -258,6 +252,8 @@ try:
         return_perf_metrics=True,
         **scheduler,
     )
+    if batch_mode:
+        print(f"TRT batch scheduler: {status['batch_scheduler']}", flush=True)
     status.update(load_s=round(time.perf_counter() - t0, 3), stage="loaded")
     write("run_status.json", status)
     print("Model loaded in", status["load_s"], "s", flush=True)
