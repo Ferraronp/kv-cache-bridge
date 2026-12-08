@@ -297,6 +297,34 @@ def comparisons(summary):
     return results
 
 
+def hybrid_comparisons(rows):
+    """Compare each hybrid with both native paths on the same measured repeats."""
+    by_case = {}
+    for row in rows:
+        if row["batch_verified"]:
+            key = row["batch_size"], row["workload"], tuple(row["lengths"]), row["generation_steps"]
+            by_case.setdefault(key, {}).setdefault(row["repeat"], {})[row["pipeline"]] = row["total_ms"]
+
+    report = []
+    for (size, workload, lengths, steps), repeats in by_case.items():
+        for hybrid in ("hybrid", *TAIL_PIPELINES):
+            modes = ("trt", "llama", hybrid)
+            matched = [times for times in repeats.values() if all(mode in times for mode in modes)]
+            if not matched:
+                continue
+            best_native_ratios = [min(times["trt"], times["llama"]) / times[hybrid] for times in matched]
+            report.append({
+                "batch_size": size, "workload": workload, "lengths": lengths, "generation_steps": steps,
+                "hybrid": hybrid, "repeats": len(matched),
+                "total_ms": {mode: median(times[mode] for times in matched) for mode in modes},
+                "vs_trt_speedup": median(times["trt"] / times[hybrid] for times in matched),
+                "vs_llama_speedup": median(times["llama"] / times[hybrid] for times in matched),
+                "vs_fastest_native_speedup": median(best_native_ratios),
+                "repeats_faster_than_both": sum(ratio > 1 for ratio in best_native_ratios),
+            })
+    return report
+
+
 def tail_comparisons(rows):
     def prefill_schedule(row):
         return [frame["request_spans"] for frame in row["prefill_forwards"]]
@@ -408,6 +436,7 @@ def main():
                                       "tail_only": args.tail_only, "lengths": lengths,
                                       "kv_pool_fraction": args.kv_pool_fraction, "rows": summary,
                                       "comparison": comparisons(summary), "tail_comparison": tail,
+                                      "hybrid_vs_native": hybrid_comparisons(rows),
                                       "batch_errors": batch_errors, "errors": errors})
     print(f"Summary: {run.output / 'summary.json'}", flush=True)
     mismatches = [(row["batch_size"], row["workload"]) for row in tail

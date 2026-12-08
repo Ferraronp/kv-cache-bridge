@@ -76,6 +76,20 @@ class Memory:
 
 
 class ExperimentsTest(unittest.TestCase):
+    def test_hybrid_compares_only_matching_verified_native_repeats(self):
+        defaults = {"batch_size": 4, "workload": "1024", "lengths": [1024] * 4, "generation_steps": 4,
+                    "batch_verified": True}
+        rows = []
+        for repeat, times in enumerate(((200, 100, 80), (100, 300, 125), (400, 500, 60)), start=1):
+            for pipeline, total_ms in zip(("trt", "llama", "hybrid-kv-only"), times, strict=True):
+                rows.append({**defaults, "repeat": repeat, "pipeline": pipeline, "total_ms": total_ms,
+                             "batch_verified": not (repeat == 3 and pipeline == "llama")})
+        comparison, = batch_bench.hybrid_comparisons(rows)
+        self.assertEqual(comparison["repeats"], 2)
+        self.assertEqual(comparison["total_ms"], {"trt": 150, "llama": 200, "hybrid-kv-only": 102.5})
+        self.assertEqual(comparison["vs_fastest_native_speedup"], (1.25 + .8) / 2)
+        self.assertEqual(comparison["repeats_faster_than_both"], 1)
+
     def test_batch_scheduler_decouples_vanilla_page_size_and_forward_budget(self):
         class Creator:
             def __init__(self, *, tokens_per_block, max_num_tokens):
