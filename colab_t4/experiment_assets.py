@@ -105,7 +105,7 @@ def reuse_cuda(run, trt_env):
         raise RuntimeError(f"Existing llama.cpp CUDA backend dependencies missing: {missing}")
 
     native = PROJECT_ROOT / "native"
-    names = ("llama_bench.cpp", "llama_experiments.inc", "llama_batch.inc", "kv_live.h", "kv_cuda.h")
+    names = ("llama_bench.cpp", "llama_experiments.inc", "llama_batch.inc", "llama_stream.inc", "kv_live.h", "kv_cuda.h")
     key = sha256(adapter.name.encode() + b"".join((native / name).read_bytes() for name in names)).hexdigest()[:16]
     build = cache / f"experiments-{key}"
     build.mkdir(parents=True, exist_ok=True)

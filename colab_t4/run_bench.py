@@ -72,20 +72,29 @@ def llama_worker(args, log, timeout, *, on_error=None, env=None, request_timeout
         thread = Thread(target=read_stdout, daemon=True)
         thread.start()
 
-        def receive(expected, command=None):
-            if command is not None:
-                proc.stdin.write(command + "\n")
-                proc.stdin.flush()
-            limit = timeout if expected == "READY" or request_timeout is None else request_timeout
+        def send(command):
+            proc.stdin.write(command + "\n")
+            proc.stdin.flush()
+
+        def poll(expected, wait=0):
             try:
-                reply = replies.get(timeout=limit)
+                reply = replies.get(timeout=wait)
             except Empty:
-                tail = log.read_text(errors="replace")[-3500:]
-                raise TimeoutError(f"{log.name}: timed out after {limit}s awaiting {expected}\n{tail}") from None
+                return None
             if not reply or reply.split(maxsplit=1)[0] != expected:
                 tail = log.read_text(errors="replace")[-3500:]
                 raise RuntimeError(f"{log.name}: expected {expected}, got {reply!r}\n{tail}")
             return reply.split(maxsplit=1)[1:]
+
+        def receive(expected, command=None):
+            if command is not None:
+                send(command)
+            limit = timeout if expected == "READY" or request_timeout is None else request_timeout
+            reply = poll(expected, limit)
+            if reply is None:
+                tail = log.read_text(errors="replace")[-3500:]
+                raise TimeoutError(f"{log.name}: timed out after {limit}s awaiting {expected}\n{tail}")
+            return reply
 
         stopped = False
 
@@ -100,6 +109,8 @@ def llama_worker(args, log, timeout, *, on_error=None, env=None, request_timeout
                 proc.wait()
 
         receive.stop = stop
+        receive.send = send
+        receive.poll = poll
         try:
             yield receive
             if not stopped:

@@ -26,6 +26,8 @@ resident = cfg.get("resident", False)
 experiment = cfg.get("experiment", False)
 batch_mode = "batch_size" in cfg
 batch_size = cfg.get("batch_size", 1)
+continuous = cfg.get("continuous", False)
+stream = None
 native_batch_only = cfg.get("native_batch_only", False)
 active_batch = None
 prefill_only = cfg.get("prefill_only", False)
@@ -120,11 +122,12 @@ try:
     from .experiment_transfer import destination_hash, transfer
 
     if batch_mode and not (resident and experiment and chunked_prefill and source_format == "fp16"
-                           and batch_size in BATCH_SIZES):
+                           and (1 <= batch_size <= 64 if continuous else batch_size in BATCH_SIZES)):
         raise ValueError("Batch mode requires the resident chunked FP16 experiment")
     if native_batch_only and not batch_mode:
         raise ValueError("Native batch only requires batch mode")
-    if prefill_budget != controls["prefill_chunk_tokens"] * batch_size or any(
+    if ((continuous and not T512_CHUNK_TOKENS <= prefill_budget <= T512_CHUNK_TOKENS * batch_size)
+            or (not continuous and prefill_budget != controls["prefill_chunk_tokens"] * batch_size)) or any(
         case["length"] + 1 > context for case in cfg["cases"]
     ):
         raise RuntimeError("The TRT request plan does not fit the T512 context or chunk budget")
@@ -203,6 +206,7 @@ try:
     t0 = time.perf_counter()
     source_dtype = torch.float8_e4m3fn if source_format == "fp8" else torch.float16
     scheduler = {}
+    capacity = {}
     if batch_mode:
         from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
         from tensorrt_llm._torch.pyexecutor.executor_request_queue import ExecutorRequestQueue
@@ -210,8 +214,14 @@ try:
 
         from .batch_scheduler import install_batch_cache_history, install_batch_geometry
 
-        status["batch_scheduler"] = install_batch_geometry(KvCacheCreator, KVCacheV2Scheduler, T512_CHUNK_TOKENS)
-        install_batch_cache_history(KVCacheManagerV2, KVCacheV2Scheduler, lambda: active_batch is not None)
+        on_cache = None
+        if continuous:
+            from .stream_trt import StreamTRT, cache_capacity
+            on_cache = lambda manager: capacity.update(cache_capacity(manager))
+        status["batch_scheduler"] = install_batch_geometry(KvCacheCreator, KVCacheV2Scheduler, T512_CHUNK_TOKENS,
+                                                          cache_ready=on_cache)
+        install_batch_cache_history(KVCacheManagerV2, KVCacheV2Scheduler,
+                                    lambda: active_batch is not None or stream is not None)
         status["batch_scheduler"]["trim_sliding_window_between_chunks"] = True
         fetch_requests = ExecutorRequestQueue.get_from_request_queue
 
@@ -232,7 +242,8 @@ try:
                     tracker.queue_arrivals = len(requests)
             return requests
 
-        ExecutorRequestQueue.get_from_request_queue = fetch_batch
+        if not continuous:
+            ExecutorRequestQueue.get_from_request_queue = fetch_batch
         scheduler = {
             "scheduler_config": SchedulerConfig(capacity_scheduler_policy="MAX_UTILIZATION"),
             "batch_wait_timeout_ms": 0,
@@ -299,12 +310,14 @@ try:
 
         def prepare_batch_inputs(self, scheduled_requests, *args, **kwargs):
             inputs, gather_ids = original_prepare_inputs(self, scheduled_requests, *args, **kwargs)
-            if active_batch is not None and active_batch[0].prune_tail:
+            if stream is not None or (active_batch is not None and active_batch[0].prune_tail):
                 requests = scheduled_requests.context_requests
                 metadata = inputs["attn_metadata"]
                 if list(metadata.request_ids[:metadata.num_contexts]) != [r.py_request_id for r in requests]:
                     raise RuntimeError("TRT context request order differs from the prepared token order")
                 metadata.kv_bridge_final_context = tuple(r.is_last_context_chunk for r in requests)
+                if stream is not None and not native_batch_only:
+                    metadata.kv_bridge_stream_context = tuple(requests)
             return inputs, gather_ids
 
         PyTorchModelEngine._prepare_inputs = prepare_batch_inputs
@@ -433,6 +446,32 @@ try:
 
 
     active = None
+    def stream_forward(self, *args, **kwargs):
+        if stream is None:
+            return original_forward(self, *args, **kwargs)
+        meta = kwargs.get("attn_metadata", args[0] if args else None)
+        contexts = int(meta.num_contexts)
+        lengths = [int(n) for n in meta.seq_lens]
+        if not shared_sources:
+            shared_sources.update(check_model_layout(self.model))
+        if not native_batch_only:
+            logits = write_prompt_kv(self, writer_count, torch.float32, *args, **kwargs)
+
+            def collect(req_id, length, destination, copies):
+                capture_pages(meta, destination, length, "", None, request_id=req_id, batch_copies=copies)
+
+            stream.place(meta.kv_bridge_stream_context, collect, torch.cuda.current_stream().synchronize)
+        elif contexts:
+            if any(n != 1 for n in lengths[contexts:]):
+                raise RuntimeError("Continuous pruned TRT requires one token per decode sequence")
+            slots, rows = tail_rows(lengths, meta.kv_bridge_final_context, contexts)
+            logits = (prune_shared_forward(self, writer_count, torch, slots, rows, *args, **kwargs)
+                      if len(rows) < sum(lengths) else original_forward(self, *args, **kwargs))
+        else:
+            logits = original_forward(self, *args, **kwargs)
+        stream.emit("step", contexts=contexts, decode=int(meta.num_generations))
+        return logits
+
     def timed_batch_forward(self, *args, **kwargs):
         if active_batch is None:
             return original_forward(self, *args, **kwargs)
@@ -676,7 +715,7 @@ try:
         return record
 
     admission_hooks = watch_kv_admission(KVCacheManagerV2, lambda: active) if cfg.get("trace_progress") else {}
-    gm.Gemma4ForCausalLM.forward = timed_batch_forward if batch_mode else timed_forward
+    gm.Gemma4ForCausalLM.forward = stream_forward if continuous else (timed_batch_forward if batch_mode else timed_forward)
     try:
         if prefill_only:
             lengths = sorted({case["length"] for case in cfg["cases"]})
@@ -711,6 +750,21 @@ try:
                         write("prefill_profile.json", profiles)
                         break
                     write("prefill_profile.json", profiles)
+        elif continuous:
+            controller = StreamTRT(llm, SamplingParams, protocol, Path(cfg["control"]), batch_size,
+                                   dev=None if native_batch_only else dev)
+            if not capacity:
+                raise RuntimeError("Missing continuous TRT cache geometry")
+            with controller as stream:
+                print("READY " + json.dumps(capacity, separators=(",", ":")), flush=True, file=protocol)
+                for line in sys.stdin:
+                    verb, *values = line.split()
+                    if verb == "QUIT":
+                        break
+                    if verb != "CONT_SUBMIT" or len(values) != 4:
+                        raise ValueError(f"Invalid continuous TRT command: {line}")
+                    stream.submit(*map(int, values))
+            stream = None
         elif resident:
             if not batch_mode:
                 dev.call("load_quant", os.fsencode(cfg["cubin"]))

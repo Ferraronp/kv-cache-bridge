@@ -61,8 +61,8 @@ def sections(n, pair, streams=1):
 
 
 def plan(n, pair, *, streams=1):
-    if not 1 <= streams <= 8:
-        raise ValueError("Expected 1–8 KV streams")
+    if not 1 <= streams <= 64:
+        raise ValueError("Expected 1–64 KV streams")
     parts = list(sections(n, pair, streams))
     placements = [op for _, op in parts if op is not None]
     return b"".join(header for header, _ in parts), placements, sum(op.target_bytes for op in placements)

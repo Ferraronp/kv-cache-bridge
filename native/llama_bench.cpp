@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <limits>
 #include <stdexcept>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -439,6 +440,7 @@ void decode_request(llama_context * ctx, const llama_vocab * vocab, const Mappin
 #ifdef KV_EXPERIMENTS
 #include "llama_experiments.inc"
 #include "llama_batch.inc"
+#include "llama_stream.inc"
 #endif
 
 int main(int argc, char ** argv) try {
@@ -458,18 +460,20 @@ int main(int argc, char ** argv) try {
     }
     require(argc == 13
 #ifdef KV_EXPERIMENTS
-            || argc == 14
+            || argc == 14 || argc == 18
 #endif
-            , "Usage: kv_llama MODEL CONTROL_DIR IPC_A UUID CTX K V STEPS WARM_STEPS SEED ARENA_BYTES CUBIN [BATCH]");
+            , "Usage: kv_llama MODEL CONTROL_DIR IPC_A UUID CTX K V STEPS WARM_STEPS SEED ARENA_BYTES CUBIN [BATCH [LIVE_TOKENS STEP_TOKENS HEADROOM_MIB HYBRID]]");
     const Path dir(argv[2]);
     const int context = std::stoi(argv[5]);
     const int steps = std::stoi(argv[8]);
     const int warm_steps = std::stoi(argv[9]);
     const uint32_t seed = std::stoul(argv[10]);
     const size_t arena_bytes = std::stoull(argv[11]);
-    const bool batch_mode = argc == 14;
-    const int max_batch = batch_mode ? std::stoi(argv[13]) : 1;
-    require(max_batch > 0 && max_batch <= 8 && (!batch_mode || (std::strcmp(argv[3], "-") == 0 && steps >= 2)),
+    const bool continuous = argc == 18;
+    const bool stream_hybrid = continuous && std::strcmp(argv[17], "1") == 0;
+    const bool batch_mode = argc == 14 || continuous;
+    int max_batch = batch_mode ? std::stoi(argv[13]) : 1;
+    require(max_batch > 0 && max_batch <= (continuous ? 64 : 8) && (!batch_mode || (std::strcmp(argv[3], "-") == 0 && steps >= 2)),
             "Invalid resident batch configuration");
     require(steps > 0 && steps <= 128 && warm_steps > 0, "Invalid generation length");
     cuda_check(kv_init());
@@ -495,9 +499,40 @@ int main(int argc, char ** argv) try {
     cp.n_ubatch = 128;
     cp.n_seq_max = max_batch;
     if (batch_mode) cp.kv_unified = false;
+    if (continuous) {
+        const auto requested = std::stoul(argv[14]);
+        const auto step_budget = std::stoul(argv[15]);
+        const auto reserve_mib = std::stoul(argv[16]);
+        require(step_budget >= unsigned(max_batch) && step_budget <= 16384 && reserve_mib <= 16384,
+                "Invalid continuous capacity or scratch reserve");
+        size_t free_bytes = 0, total_bytes = 0;
+        ggml_backend_dev_memory(device, &free_bytes, &total_bytes);
+        const size_t reserve = reserve_mib << 20;
+        const size_t available = free_bytes > reserve ? free_bytes - reserve : 0;
+        if (stream_hybrid) {
+            // Each slot has independent pages until IPC finishes. With a
+            // unified cache another sequence may reclaim an expired SWA row
+            // from a receive plan that has yet to be written by TRT.
+            const size_t local_cells = std::min<size_t>(context, ((512 + cp.n_ubatch + 255) / 256) * 256);
+            const size_t slot_bytes = size_t(context) * 16384 + local_cells * 40960;
+            max_batch = std::min<size_t>(max_batch, available / slot_bytes);
+            cp.n_seq_max = max_batch;
+            cp.n_ctx = context * max_batch;
+            cp.kv_unified = false;
+        } else {
+            const size_t local_cells = ((512 * max_batch + cp.n_ubatch + 255) / 256) * 256;
+            const size_t local_bytes = local_cells * 40960;
+            const size_t cells = available > local_bytes ? (available - local_bytes) / 16384 : 0;
+            const size_t limit = requested ? std::min<size_t>((requested + 255) / 256 * 256, cells) : cells;
+            cp.n_ctx = std::min<size_t>(size_t(context) * max_batch, limit) / 256 * 256;
+            cp.kv_unified = true;
+        }
+        require(cp.n_ctx >= unsigned(context), "Continuous context cannot fit one full request with the reserved VRAM");
+        cp.n_batch = std::min<unsigned>(step_budget, cp.n_ctx);
+    }
     cp.type_k = cache_type(argv[6]);
     cp.type_v = cache_type(argv[7]);
-    cp.swa_full = true;
+    cp.swa_full = !continuous;
     cp.offload_kqv = true;
     cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
     auto ctx = std::unique_ptr<llama_context, decltype(&llama_free)>(
@@ -521,10 +556,42 @@ int main(int argc, char ** argv) try {
     }
     const double load_ms = ms(load_start);
 
-    std::cout << "READY " << load_ms << std::endl;
+#ifdef KV_EXPERIMENTS
+    std::unique_ptr<StreamBatch> stream;
+    if (continuous) {
+        require(llama_model_n_layer(model.get()) == 42 && cp.type_k == GGML_TYPE_F16 && cp.type_v == GGML_TYPE_F16,
+                "Continuous runner expects Gemma4 E4B FP16 KV");
+        stream = std::make_unique<StreamBatch>(ctx.get(), vocab, max_batch, llama_n_batch(ctx.get()), context);
+    }
+#endif
+    std::cout << "READY " << load_ms;
+    if (continuous) std::cout << ' ' << llama_n_ctx(ctx.get()) << ' ' << llama_n_batch(ctx.get()) << ' ' << max_batch;
+    std::cout << std::endl;
     std::string cmd;
     while (std::getline(std::cin, cmd)) {
         if (cmd == "QUIT") return 0;
+#ifdef KV_EXPERIMENTS
+        if (stream && cmd.rfind("CONT_", 0) == 0) {
+            std::istringstream input(cmd);
+            std::string operation;
+            int slot, count, suffix;
+            input >> operation;
+            if (operation == "CONT_ADD") {
+                require(bool(input >> slot >> count >> suffix), "Missing continuous request controls");
+                stream->add(dir, slot, count, suffix);
+                std::cout << "CONT_ADDED" << std::endl;
+            } else if (operation == "CONT_ACTIVATE") {
+                require(bool(input >> slot), "Missing continuous activation slot");
+                stream->activate(slot);
+                std::cout << "CONT_ACTIVE" << std::endl;
+            } else if (operation == "CONT_STEP") {
+                stream->step();
+            } else {
+                throw std::runtime_error("Unknown continuous runner command");
+            }
+            continue;
+        }
+#endif
         if (cmd == "WARM") {
             const double elapsed = warmup(ctx.get(), vocab, dir / "warm.ids", warm_steps, seed);
             std::cout << "WARM " << elapsed << std::endl;
