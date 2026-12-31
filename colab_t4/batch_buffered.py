@@ -1,5 +1,6 @@
 """Run batched prefill and decode in separate processes over one GPU arena."""
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -92,7 +93,65 @@ def decorate(job, row, steps, residency):
     return out
 
 
-def run_group(run, model, env, size, steps, vram, append, llama_runtime, mode, group, capacity, index, diagnostics):
+def required_pages(jobs, steps, pool):
+    """Peak per-pool reservation across sequential jobs, including batch warmup."""
+    block = pool["page_tokens"]
+    if block != 512:
+        raise RuntimeError(f"Unexpected V2 KV page size: {block}")
+    peak_global = peak_swa = len(jobs[0][0].lengths)
+    for job, _ in jobs:
+        native = job.pipeline in bench.TRT_NATIVE
+        total = sliding = 0
+        for length in job.stored_lengths:
+            # Prefix jobs leave decode to llama.cpp. Native generation may
+            # cross a page boundary before stale SWA history gets reclaimed.
+            tokens = length + (steps if native else 0)
+            if tokens > pool["max_context"]:
+                raise RuntimeError(f"TRT effective context {pool['max_context']} cannot fit {tokens} tokens")
+            pages = (tokens + pool["extra_tokens"] + block - 1) // block
+            total += pages
+            sliding += min(pages, 3 if native else 2)
+        peak_global = max(peak_global, total)
+        peak_swa = max(peak_swa, sliding)
+    return {"global_pages": peak_global, "swa_pages": peak_swa}
+
+
+@contextmanager
+def sized_worker(run, model, env, config, label, jobs, steps, ceiling, info):
+    """Retry once before any measured request. Never split a comparison batch."""
+    cfg = run.config
+    check = config["chunked_prefill"] and config["context"] > 512
+    fraction = config["kv_pool_fraction"]
+    for attempt in range(2):
+        tag = f"{label}-trt" + ("-resized" if attempt else "")
+        controls = dict(config, check_batch_pool=check, kv_pool_fraction=fraction)
+        command = [cfg.trt_python, "-u", "-m", "colab_t4.trt_batch", run.output / tag, model,
+                   run.json(f"{tag}.json", controls)]
+        with bench.llama_worker(command, run.output / f"{tag}.log", cfg.trt_timeout,
+                                env=env, request_timeout=300) as trt:
+            ready = trt("READY")
+            if check:
+                pool = json.loads(ready[0])
+                needed = required_pages(jobs, steps, pool)
+                detail = {"fraction": fraction, "available": pool, "required": needed}
+                info.setdefault("kv_pool_attempts", []).append(detail)
+                run.json(f"{label}-capacity.json", info["kv_pool_attempts"])
+                print(f"{label}: KV page preflight {detail}", flush=True)
+                if any(pool[key] < count for key, count in needed.items()):
+                    if attempt or fraction >= ceiling:
+                        raise RuntimeError(f"Insufficient TRT KV pages before submission: {detail}. "
+                                           "Increase --kv-pool-ceiling or reduce batch size.")
+                    ratio = max(count / max(1, pool[key]) for key, count in needed.items())
+                    # Allow for integral window partitioning and allocation jitter.
+                    fraction = min(ceiling, fraction * ratio * 1.10)
+                    continue
+            info["effective_kv_pool_fraction"] = fraction
+            yield trt
+            return
+
+
+def run_group(run, model, env, size, steps, vram, append, llama_runtime, mode, group, capacity, index, diagnostics,
+              kv_pool_ceiling=0.45):
     cfg = run.config
     label = f"batch-{size}-group-{index}"
     group_start = perf_counter()
@@ -128,12 +187,8 @@ def run_group(run, model, env, size, steps, vram, append, llama_runtime, mode, g
                               bridge=str(cuda.bridge))
                 trt_env = dict(env, LD_LIBRARY_PATH=os.pathsep.join([env["LD_LIBRARY_PATH"], *cuda.library_dirs]))
             start_load = perf_counter()
-            command = [cfg.trt_python, "-u", "-m", "colab_t4.trt_batch", run.output / f"{label}-trt", model,
-                       run.json(f"{label}-trt.json", config)]
             print(f"{label}: loading TRT with {capacity / 2**20:.0f} MiB of KV staging", flush=True)
-            with bench.llama_worker(command, run.output / f"{label}-trt.log", cfg.trt_timeout,
-                                    env=trt_env, request_timeout=300) as trt:
-                trt("READY")
+            with sized_worker(run, model, trt_env, config, label, trt_jobs, steps, kv_pool_ceiling, info) as trt:
                 info["trt_load_ms"] = (perf_counter() - start_load) * 1000
                 bench.configure_case(directory, (82,) * size, 0, 2, llama_slots=False)
                 warm = "BATCH_NATIVE_PRUNED" if all(job.pipeline == "trt-pruned" for job, _ in trt_jobs) else "BATCH_NATIVE"
@@ -211,7 +266,7 @@ def run_group(run, model, env, size, steps, vram, append, llama_runtime, mode, g
 
 
 def run_size(run, model, env, size, steps, vram, append, *, pipelines, llama_runtime=None, uniform_only=False,
-             buffer_mib=768, mode="chunked"):
+             buffer_mib=768, mode="chunked", kv_pool_ceiling=0.45):
     cfg = run.config
     cases = [(str(n), (n,) * size) for n in cfg.lengths] if uniform_only else list(bench.workloads(size, cfg.lengths))
     jobs = []
@@ -225,6 +280,7 @@ def run_size(run, model, env, size, steps, vram, append, *, pipelines, llama_run
             jobs.extend(Workload(label, lengths, pipeline, repeat) for pipeline in order)
     diagnostics = {}
     for index, (group, capacity) in enumerate(arena_groups(jobs, buffer_mib << 20), 1):
-        run_group(run, model, env, size, steps, vram, append, llama_runtime, mode, group, capacity, index, diagnostics)
+        run_group(run, model, env, size, steps, vram, append, llama_runtime, mode, group, capacity, index, diagnostics,
+                  kv_pool_ceiling=kv_pool_ceiling)
     if verify:
         bench.check_tail_diagnostics(run, size, (n,) * size, diagnostics)

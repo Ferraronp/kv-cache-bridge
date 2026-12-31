@@ -1,7 +1,7 @@
 """Use fixed KV pages with the patched VANILLA attention in the rc20 batch worker."""
 
 
-def install_batch_geometry(cache_creator_type, scheduler_type, chunk_tokens):
+def install_batch_geometry(cache_creator_type, scheduler_type, chunk_tokens, *, cache_ready=None):
     geometry = {}
     init_cache_creator = cache_creator_type.__init__
     init_scheduler = scheduler_type.__init__
@@ -30,6 +30,8 @@ def install_batch_geometry(cache_creator_type, scheduler_type, chunk_tokens):
         geometry.update(kv_page_tokens=page_tokens, max_num_tokens=max_num_tokens, max_batch_size=max_batch_size,
                         original_chunk_unit_tokens=original_chunk_unit, chunk_unit_tokens=self.chunk_unit_size,
                         max_context_tokens_per_request=self.max_context_length)
+        if cache_ready is not None:
+            cache_ready(kv_cache_manager)
 
     cache_creator_type.__init__ = init_batch_cache
     scheduler_type.__init__ = init_batch_scheduler

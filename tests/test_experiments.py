@@ -141,6 +141,22 @@ class ExperimentsTest(unittest.TestCase):
         self.assertEqual(partial["vs_trt_pruned_speedup"], 1.25)
         self.assertNotIn("vs_fastest_native_speedup", partial)
 
+        # The Colab presets run pruned TRT, llama and KV-only without full TRT.
+        triple = only_pruned_and_hybrid + [
+            {**defaults, "repeat": 1, "pipeline": "llama", "total_ms": 96},
+            {**defaults, "repeat": 2, "pipeline": "llama", "total_ms": 999},
+        ]
+        paired, = batch_bench.hybrid_comparisons(triple)
+        self.assertEqual(paired["repeats_with_llama"], 1)
+        self.assertEqual(paired["vs_llama_speedup"], 1.2)
+        pair, = batch_bench.hybrid_comparisons(triple[1:])
+        self.assertEqual(pair["vs_llama_speedup"], 1.2)
+        triple[1]["elapsed_with_queue_and_model_swap_ms"] = 160
+        buffered, = batch_bench.hybrid_comparisons(triple)
+        self.assertEqual(buffered["total_ms_basis"], "active_stages")
+        self.assertEqual(buffered["vs_llama_including_queue_and_swap_speedup"], 0.6)
+        self.assertEqual(buffered["vs_trt_pruned_including_queue_and_swap_speedup"], 0.625)
+
     def test_batch_scheduler_decouples_vanilla_page_size_and_forward_budget(self):
         class Creator:
             def __init__(self, *, tokens_per_block, max_num_tokens):
