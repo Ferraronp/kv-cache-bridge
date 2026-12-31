@@ -74,6 +74,9 @@ class ContinuousTest(unittest.TestCase):
         self.assertEqual(summary["admitted"], 3)
         self.assertEqual(summary["completed"], 1)
         self.assertEqual(summary["output_tokens"], 6)
+        self.assertEqual(summary["output_tokens_per_llama_forward"], 2)
+        self.assertEqual(summary["mean_slots_per_llama_forward"],
+                         dict(free=0, pending_kv=0, context=1, decoding=1))
         self.assertEqual(summary["completed_during_drain"], 2)
         self.assertEqual(summary["steps"]["llama"]["mixed_prefill_decode_forwards"], 1)
         self.assertEqual(summary["admissions_while_decoding"], 1)
@@ -199,7 +202,8 @@ class ContinuousTest(unittest.TestCase):
                     else:
                         live[slot] -= 1
                 states.append(len(work))
-                return [json.dumps(dict(contexts=0, decode=len(work), work=work))]
+                contexts = sum(item[1] for item in work)
+                return [json.dumps(dict(contexts=contexts, decode=len(work)-contexts, work=work))]
 
         pool = dict(global_pages=32, swa_pages=32, extra_tokens=0, page_tokens=512, max_context=4352)
         with TemporaryDirectory() as tmp, patch.object(bench, "perf_counter", lambda: clock.now):
@@ -208,6 +212,11 @@ class ContinuousTest(unittest.TestCase):
             summary = window.run((82,), (2,), 1, 1)
             self.assertFalse((Path(tmp) / "llama-cache.lock").exists())
         self.assertEqual(summary["peak_pending_prefills"], 1)
+        occupancy = summary["mean_slots_per_llama_forward"]
+        self.assertAlmostEqual(sum(occupancy.values()), 3)
+        self.assertGreater(occupancy["pending_kv"], 0)
+        self.assertAlmostEqual(occupancy["context"] + occupancy["decoding"],
+                               summary["output_tokens_per_llama_forward"])
         self.assertGreater(max(states), 1)
         self.assertGreater(summary["completed"], 3)
         self.assertEqual(summary["still_live_after_drain"], 0)
@@ -229,3 +238,32 @@ class ContinuousTest(unittest.TestCase):
             self.assertEqual(check["paired_completed_including_drain"], 2)
             self.assertEqual(check["first_different_request_ids"], [0])
             self.assertFalse(check["all_equal"])
+
+    def test_isolated_worker_requires_private_streams_before_first_submission(self):
+        args = SimpleNamespace(slots=4, hybrid_prefill_tokens=1024, step_tokens=4096,
+                               hybrid_kv_fraction=.25, max_pending_prefills=2, live_tokens=0, headroom_mib=2048)
+        cuda = SimpleNamespace(bridge="bridge", library_dirs=[], runner="runner", cubin="cubin", env={})
+        calls = []
+
+        @contextmanager
+        def worker(command, *unused, **kwargs):
+            producer = "colab_t4.trt_batch" in command
+            if producer:
+                config = json.loads(command[-1].read_text())
+                self.assertTrue(config["isolated"])
+                self.assertEqual(config["prefill_chunk_tokens"], 1024)
+            else:
+                self.assertEqual(command[-3], 4096)
+
+            def receive(expected):
+                calls.append(expected)
+                return ["{}" if producer else "10 17408 4096 4"]
+            receive.stop = lambda: calls.append("stopped")
+            yield receive
+
+        with TemporaryDirectory() as tmp, patch.object(bench, "llama_worker", worker):
+            run = bench.Run(bench.Config(lengths=(4096,)), Path(tmp), (8, 9))
+            with self.assertRaisesRegex(RuntimeError, "private llama.cpp KV streams"):
+                bench.measure(run, args, bench.ISOLATED, "model", {"LD_LIBRARY_PATH": ""},
+                              ("gguf", cuda, "uuid"), None)
+        self.assertEqual(calls, ["READY", "READY", "stopped"])

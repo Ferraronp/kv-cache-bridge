@@ -205,7 +205,13 @@ class Window:
         event = json.loads(payload)
         if at <= self.deadline:
             self.count_step("llama", event["contexts"], event["decode"])
-            self.llama_steps_while_trt_pending += int(any(job.state == "trt" for job in self.active.values()))
+            # Snapshot before processing completions. "pending" includes
+            # producer replies that arrived during this synchronous llama step.
+            pending = sum(job.state == "trt" for job in self.active.values())
+            self.llama_steps_while_trt_pending += int(pending > 0)
+            self.slot_totals.update(free=self.slots - len(self.active), pending_kv=pending,
+                                    context=len(self.active) - pending - event["decode"],
+                                    decoding=event["decode"])
         for slot, _, token, done in event["work"]:
             job = self.active[slot]
             if job.state != "llama":
@@ -224,6 +230,7 @@ class Window:
         self.steps = {name: dict(forwards=0, mixed_prefill_decode_forwards=0, peak_context_sequences=0,
                                  peak_decode_sequences=0) for name in ("trt", "llama")}
         self.llama_steps_while_trt_pending = 0
+        self.slot_totals = Counter()
         peak_live = peak_tokens = refills = peak_pending = 0
         next_progress = self.start + 10
         queue = AdmissionQueue(lengths, outputs, 1 if warm else self.slots)
@@ -285,7 +292,11 @@ class Window:
         placements = [r.placement for r in self.jobs if r.placement and r.placement["t"] <= self.deadline]
         for job in self.active.values():
             self.write_row(job)
+        forwards = self.steps["llama"]["forwards"]
         return {"pipeline": self.pipeline, "seconds": seconds, "admitted": len(self.jobs),
+                "output_tokens_per_llama_forward": out_count / forwards if forwards else None,
+                "mean_slots_per_llama_forward": ({k: v / forwards for k, v in self.slot_totals.items()}
+                                                 if forwards else None),
                 "completed": len(done), "unfinished_at_cutoff": len(self.jobs) - len(done),
                 "completed_during_drain": sum(r.finished is not None for r in self.jobs) - len(done),
                 "still_live_after_drain": len(self.active),
