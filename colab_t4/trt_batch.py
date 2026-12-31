@@ -752,7 +752,7 @@ try:
                     write("prefill_profile.json", profiles)
         elif continuous:
             controller = StreamTRT(llm, SamplingParams, protocol, Path(cfg["control"]), batch_size,
-                                   dev=None if native_batch_only else dev)
+                                   dev=None if native_batch_only else dev, isolated=cfg.get("isolated", False))
             if not capacity:
                 raise RuntimeError("Missing continuous TRT cache geometry")
             with controller as stream:

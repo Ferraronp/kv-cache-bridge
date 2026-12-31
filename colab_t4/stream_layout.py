@@ -1,5 +1,5 @@
 """Controls and GPU placement shared by the continuous workers."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from fcntl import LOCK_EX, flock
 
 from .bench_layout import make_control
@@ -35,8 +35,11 @@ def write_prompt(directory, slot, ids, streams=1):
 
 @contextmanager
 def exclusive_llama_cache(directory):
-    # A llama iteration may read masked rows from other sequences in the
-    # unified allocation. Serialize its access with direct IPC writes.
+    # Serialized reference mode for the same private-stream layout.
     with (directory / "llama-cache.lock").open("ab") as lock:
         flock(lock, LOCK_EX)
         yield
+
+
+def cache_guard(directory, isolated):
+    return nullcontext() if isolated else exclusive_llama_cache(directory)

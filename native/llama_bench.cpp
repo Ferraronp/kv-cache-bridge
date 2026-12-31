@@ -561,11 +561,18 @@ int main(int argc, char ** argv) try {
     if (continuous) {
         require(llama_model_n_layer(model.get()) == 42 && cp.type_k == GGML_TYPE_F16 && cp.type_v == GGML_TYPE_F16,
                 "Continuous runner expects Gemma4 E4B FP16 KV");
-        stream = std::make_unique<StreamBatch>(ctx.get(), vocab, max_batch, llama_n_batch(ctx.get()), context);
+        stream = std::make_unique<StreamBatch>(ctx.get(), vocab, max_batch, llama_n_batch(ctx.get()), context, stream_hybrid);
     }
 #endif
+    // Only a private stream per sequence permits simultaneous IPC placement
+    // and decode. Advertise this explicitly to the continuous controller.
     std::cout << "READY " << load_ms;
-    if (continuous) std::cout << ' ' << llama_n_ctx(ctx.get()) << ' ' << llama_n_batch(ctx.get()) << ' ' << max_batch;
+    if (continuous) {
+        std::cout << ' ' << llama_n_ctx(ctx.get()) << ' ' << llama_n_batch(ctx.get()) << ' ' << max_batch;
+        if (stream_hybrid && !cp.kv_unified && llama_n_ctx_seq(ctx.get()) * max_batch == llama_n_ctx(ctx.get())) {
+            std::cout << " private-streams";
+        }
+    }
     std::cout << std::endl;
     std::string cmd;
     while (std::getline(std::cin, cmd)) {

@@ -16,15 +16,15 @@ class StreamBatch {
     };
 
 public:
-    StreamBatch(llama_context * ctx, const llama_vocab * vocab, int capacity, int budget, int context)
-        : ctx(ctx), vocab(vocab), slots(capacity), batch(budget), budget(budget), context(context) {}
+    StreamBatch(llama_context * ctx, const llama_vocab * vocab, int capacity, int budget, int context, bool hybrid)
+        : ctx(ctx), vocab(vocab), slots(capacity), batch(budget), budget(budget), context(context), hybrid(hybrid) {}
 
     void add(const Path & dir, int index, int steps, llama_token suffix) {
         auto & slot = get(index);
         require(slot.phase == Phase::free && steps >= 2 && steps <= 128, "Invalid load of continuous slot");
         require(llama_memory_seq_pos_max(llama_get_memory(ctx), index) == -1,
                 "Continuous slot still has cached positions");
-        const bool hybrid = suffix >= 0;
+        require(hybrid == (suffix >= 0), "Continuous request differs from the cache mode");
         const auto folder = dir / ("slot-" + std::to_string(index));
         Input input(folder / "request.bin");
         require(input.forced.empty() && input.prompt.size() + steps + hybrid <= size_t(context),
@@ -63,11 +63,19 @@ public:
         int decoding = 0;
         for (int i = 0; i < int(slots.size()); ++i) {
             auto & slot = slots[i];
+            // The pinned non-unified llama.cpp splits on gaps in sequence
+            // IDs. Insert the one-token tails in slot order with decode.
+            // Never submit a slot while the producer owns its KV stream.
+            if (hybrid && slot.phase == Phase::prefill) {
+                require(slot.position + 1 == int(slot.prompt.size()), "Missing hybrid suffix");
+                work.push_back({i, 1, append_token(batch, slot.prompt.back(), slot.position++, i, true)});
+                continue;
+            }
             if (slot.phase != Phase::decode) continue;
             ++decoding;
             work.push_back({i, 0, append_token(batch, slot.last, slot.position++, i, true)});
         }
-        for (int n = 0; n < int(slots.size()) && batch.value.n_tokens < budget; ++n) {
+        for (int n = 0; !hybrid && n < int(slots.size()) && batch.value.n_tokens < budget; ++n) {
             const int i = (cursor + n) % slots.size();
             auto & slot = slots[i];
             if (slot.phase != Phase::prefill) continue;
@@ -121,5 +129,6 @@ private:
     Batch batch;
     const int budget;
     const int context;
+    const bool hybrid;
     int cursor = 0;
 };
