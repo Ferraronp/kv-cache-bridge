@@ -357,27 +357,36 @@ def comparisons(summary):
 def hybrid_comparisons(rows):
     """Compare each hybrid with both native paths on the same measured repeats."""
     by_case = {}
+    staged = {}
     for row in rows:
         if row["batch_verified"]:
             key = row["batch_size"], row["workload"], tuple(row["lengths"]), row["generation_steps"]
             by_case.setdefault(key, {}).setdefault(row["repeat"], {})[row["pipeline"]] = row["total_ms"]
+            if "elapsed_with_queue_and_model_swap_ms" in row:
+                staged[key, row["repeat"], row["pipeline"]] = row["elapsed_with_queue_and_model_swap_ms"]
 
     report = []
-    for (size, workload, lengths, steps), repeats in by_case.items():
+    for key, repeats in by_case.items():
+        size, workload, lengths, steps = key
         for hybrid in ("hybrid", *TAIL_PIPELINES):
             modes = ("trt", "llama", hybrid)
             matched = [times for times in repeats.values() if all(mode in times for mode in modes)]
             pruned_matches = [times for times in repeats.values() if "trt-pruned" in times and hybrid in times]
-            if not (matched or pruned_matches):
+            llama_matches = [times for times in repeats.values() if "llama" in times and hybrid in times]
+            if not (matched or pruned_matches or llama_matches):
                 continue
             result = {"batch_size": size, "workload": workload, "lengths": lengths, "generation_steps": steps,
                       "hybrid": hybrid, "repeats": len(matched)}
+            if llama_matches:
+                result.update(
+                    repeats_with_llama=len(llama_matches),
+                    vs_llama_speedup=median(times["llama"] / times[hybrid] for times in llama_matches),
+                )
             if matched:
                 best_native_ratios = [min(times["trt"], times["llama"]) / times[hybrid] for times in matched]
                 result.update(
                     total_ms={mode: median(times[mode] for times in matched) for mode in modes},
                     vs_trt_speedup=median(times["trt"] / times[hybrid] for times in matched),
-                    vs_llama_speedup=median(times["llama"] / times[hybrid] for times in matched),
                     vs_fastest_native_speedup=median(best_native_ratios),
                     repeats_faster_than_both=sum(ratio > 1 for ratio in best_native_ratios),
                 )
@@ -391,6 +400,17 @@ def hybrid_comparisons(rows):
                 result["vs_fastest_including_trt_pruned_speedup"] = median(
                     min(times[mode] for mode in ("trt", "trt-pruned", "llama")) / times[hybrid]
                     for times in all_matched)
+            # Buffered SM75 total_ms measures only active stages. Also expose
+            # observed latency through queueing and the switch to llama.cpp.
+            elapsed = [(times, staged[key, repeat, hybrid]) for repeat, times in repeats.items()
+                       if (key, repeat, hybrid) in staged]
+            if elapsed:
+                result["total_ms_basis"] = "active_stages"
+                for baseline in ("llama", "trt", "trt-pruned"):
+                    ratios = [times[baseline] / wall for times, wall in elapsed if baseline in times]
+                    if ratios:
+                        name = baseline.replace("-", "_")
+                        result[f"vs_{name}_including_queue_and_swap_speedup"] = median(ratios)
             report.append(result)
     return report
 
@@ -457,6 +477,8 @@ def main():
     parser.add_argument("--no-mixed", action="store_true", help="Skip the mixed-length workload")
     parser.add_argument("--buffer-mib", type=int, default=768, help="SM75 GPU staging budget per group (MiB)")
     parser.add_argument("--kv-pool-fraction", type=float, default=0.25)
+    parser.add_argument("--kv-pool-ceiling", type=float, default=0.45,
+                        help="SM75 maximum fraction for one resize on KV shortage (0 disables resizing)")
     args = parser.parse_args()
     try:
         sizes = tuple(map(int, args.batch_sizes.split(",")))
@@ -469,6 +491,8 @@ def main():
         parser.error("Choose distinct sizes from 1,2,4,8, 2–128 output tokens, and at least one repeat")
     if args.buffer_mib < 2:
         parser.error("Use at least 2 MiB for the staging buffer")
+    if not 0 <= args.kv_pool_ceiling < 1:
+        parser.error("KV pool ceiling must be in [0, 1)")
     if not 0 < args.kv_pool_fraction < 1:
         parser.error("KV pool fraction must be between 0 and 1")
     if len(lengths) != len(set(lengths)) or any(not 82 <= n <= 4096 for n in lengths):
@@ -489,7 +513,7 @@ def main():
     if run.sm == (7, 5):
         from .batch_buffered import run_size as run_buffered_size
         run_batch_size = run_buffered_size
-        batch_options = {"buffer_mib": args.buffer_mib}
+        batch_options = {"buffer_mib": args.buffer_mib, "kv_pool_ceiling": args.kv_pool_ceiling}
     elif run.sm == (8, 9):
         run_batch_size, batch_options = run_size, {}
     else:
@@ -539,7 +563,8 @@ def main():
                                       "sm": run.sm,
                                       "hybrid_residency": "sequential_gpu_buffer" if run.sm == (7, 5) else "resident_direct",
                                       **batch_options,
-                                      "kv_pool_fraction": args.kv_pool_fraction, "rows": summary,
+                                      "kv_pool_fraction": args.kv_pool_fraction,
+                                      "rows": summary,
                                       "comparison": comparisons(summary), "tail_comparison": tail,
                                       "trt_prune_comparison": trt_prune,
                                       "hybrid_vs_native": hybrid_comparisons(rows),

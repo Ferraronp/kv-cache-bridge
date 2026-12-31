@@ -206,6 +206,7 @@ try:
     t0 = time.perf_counter()
     source_dtype = torch.float8_e4m3fn if source_format == "fp8" else torch.float16
     scheduler = {}
+    batch_pool = {}
     if batch_mode:
         from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
         from tensorrt_llm._torch.pyexecutor.executor_request_queue import ExecutorRequestQueue
@@ -214,7 +215,18 @@ try:
         from .batch_scheduler import install_batch_cache_history, install_batch_geometry
 
         if chunked_prefill:
-            status["batch_scheduler"] = install_batch_geometry(KvCacheCreator, KVCacheV2Scheduler, T512_CHUNK_TOKENS)
+            def capture_pool(manager):
+                stats = manager.get_kv_cache_stats()
+                windows = {int(k): int(v) for k, v in stats.num_free_blocks_per_window_size.items()}
+                if len(windows) != 2 or 512 not in windows or max(windows) <= 512:
+                    raise RuntimeError(f"Expected separate global and sliding-window pools, got {windows}")
+                batch_pool.update(global_pages=windows[max(windows)], swa_pages=windows[512],
+                                  page_tokens=int(manager.tokens_per_block),
+                                  extra_tokens=int(manager.num_extra_kv_tokens), max_context=int(manager.max_seq_len))
+
+            status["batch_scheduler"] = install_batch_geometry(
+                KvCacheCreator, KVCacheV2Scheduler, T512_CHUNK_TOKENS,
+                cache_ready=capture_pool if cfg.get("check_batch_pool") else None)
             install_batch_cache_history(KVCacheManagerV2, KVCacheV2Scheduler, lambda: active_batch is not None)
             status["batch_scheduler"]["trim_sliding_window_between_chunks"] = True
         fetch_requests = ExecutorRequestQueue.get_from_request_queue
@@ -731,7 +743,12 @@ try:
             if not batch_mode:
                 dev.call("load_quant", os.fsencode(cfg["cubin"]))
             control = Path(cfg["control"])
-            print("READY", flush=True, file=protocol)
+            if cfg.get("check_batch_pool"):
+                if not batch_pool:
+                    raise RuntimeError("Missing V2 KV pool geometry")
+                print("READY", json.dumps(batch_pool), flush=True, file=protocol)
+            else:
+                print("READY", flush=True, file=protocol)
             for line in sys.stdin:
                 command = line.strip()
                 if command == "QUIT":

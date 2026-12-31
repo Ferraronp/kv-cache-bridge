@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -69,6 +70,9 @@ class BufferedBatchTest(unittest.TestCase):
                 directory = Path(args[2])
 
             def receive(expected, command=None):
+                if expected == "READY" and role == "trt":
+                    return [json.dumps(dict(global_pages=8, swa_pages=4, page_tokens=512,
+                                            extra_tokens=0, max_context=768))]
                 if command == "BATCH_PREFILL_KV":
                     self.assertEqual(read_json(directory / "batch_case.json")["buffer_offsets"], [0, payload])
                     save_json(directory / "trt_batch.json", {
@@ -159,3 +163,50 @@ class BufferedBatchTest(unittest.TestCase):
         first_src = source_base + offsets[1] + export_layout(lengths[1])[0][5, "k"]
         self.assertEqual(copies[ptr], (first_src, width))
         self.assertEqual(copies[ptr + width + 4096], (first_src + width, (rows - 1) * width))
+
+    def test_page_budget_reserves_decode_and_reuses_pages_between_jobs(self):
+        native = Workload("4096", (4096,) * 8, "trt-pruned", 0)
+        prefix = Workload("4096", (4096,) * 8, "hybrid-kv-only", 0)
+        pool = dict(page_tokens=512, extra_tokens=0, max_context=4352)
+        self.assertEqual(batch_buffered.required_pages([(prefix, [])], 128, pool),
+                         dict(global_pages=64, swa_pages=16))
+        self.assertEqual(batch_buffered.required_pages([(native, []), (prefix, [])], 128, pool),
+                         dict(global_pages=72, swa_pages=24))
+        with self.assertRaisesRegex(RuntimeError, "effective context"):
+            batch_buffered.required_pages([(native, [])], 128, dict(pool, max_context=4096))
+
+    def test_resize_before_generation_without_splitting_or_replaying(self):
+        config = dict(chunked_prefill=True, context=4352, kv_pool_fraction=.25)
+        jobs = [(Workload("4096", (4096,) * 8, "trt-pruned", 0), [])]
+        calls = []
+
+        @contextmanager
+        def worker(args, *unused, **kwargs):
+            fraction = read_json(args[-1])["kv_pool_fraction"]
+            calls.append(("open", fraction))
+
+            def receive(expected, command=None):
+                calls.append((expected, command))
+                if expected == "READY":
+                    return [json.dumps(dict(global_pages=60 if fraction == .25 else 80,
+                                            swa_pages=23 if fraction == .25 else 30, page_tokens=512,
+                                            extra_tokens=0, max_context=4352))]
+            try:
+                yield receive
+            finally:
+                calls.append(("close", fraction))
+
+        with TemporaryDirectory() as tmp, patch.object(batch_bench, "llama_worker", side_effect=worker):
+            run = Run(Config(lengths=(4096,)), Path(tmp), (7, 5))
+            info = {}
+            with batch_buffered.sized_worker(run, "model", {}, config, "b8", jobs, 128, .45, info) as trt:
+                trt("BATCH_DONE", "BATCH_NATIVE_PRUNED")
+            self.assertAlmostEqual(info["effective_kv_pool_fraction"], .33)
+            self.assertEqual([op for op, _ in calls], ["open", "READY", "close", "open", "READY",
+                                                    "BATCH_DONE", "close"])
+            self.assertEqual(len(read_json(Path(tmp) / "b8-capacity.json")), 2)
+            calls.clear()
+            with self.assertRaisesRegex(RuntimeError, "Insufficient TRT KV pages"):
+                with batch_buffered.sized_worker(run, "model", {}, config, "fixed", jobs, 128, 0, {}):
+                    self.fail("Underprovisioned batch reached generation")
+            self.assertEqual([op for op, _ in calls], ["open", "READY", "close"])
