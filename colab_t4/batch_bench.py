@@ -348,16 +348,21 @@ def hybrid_comparisons(rows):
             modes = ("trt", "llama", hybrid)
             matched = [times for times in repeats.values() if all(mode in times for mode in modes)]
             pruned_matches = [times for times in repeats.values() if "trt-pruned" in times and hybrid in times]
-            if not (matched or pruned_matches):
+            llama_matches = [times for times in repeats.values() if "llama" in times and hybrid in times]
+            if not (matched or pruned_matches or llama_matches):
                 continue
             result = {"batch_size": size, "workload": workload, "lengths": lengths, "generation_steps": steps,
                       "hybrid": hybrid, "repeats": len(matched)}
+            if llama_matches:
+                result.update(
+                    repeats_with_llama=len(llama_matches),
+                    vs_llama_speedup=median(times["llama"] / times[hybrid] for times in llama_matches),
+                )
             if matched:
                 best_native_ratios = [min(times["trt"], times["llama"]) / times[hybrid] for times in matched]
                 result.update(
                     total_ms={mode: median(times[mode] for times in matched) for mode in modes},
                     vs_trt_speedup=median(times["trt"] / times[hybrid] for times in matched),
-                    vs_llama_speedup=median(times["llama"] / times[hybrid] for times in matched),
                     vs_fastest_native_speedup=median(best_native_ratios),
                     repeats_faster_than_both=sum(ratio > 1 for ratio in best_native_ratios),
                 )

@@ -6,7 +6,7 @@ from time import perf_counter
 import json
 
 from .resident_layout import _read_receive_plan
-from .stream_layout import FP16, exclusive_llama_cache, prompt_tag, stream_prompt
+from .stream_layout import FP16, cache_guard, prompt_tag, stream_prompt
 
 
 def cache_capacity(manager):
@@ -19,10 +19,35 @@ def cache_capacity(manager):
             "allocated_bytes": int(kv.allocated_bytes)}
 
 
+def reserve_ranges(reservations, slot, spans):
+    # Retain each slot's last plan until that slot is recycled. The consumer
+    # can still be decoding after the producer has sent its placed event.
+    if not spans:
+        raise ValueError("Missing private KV spans")
+    for handle, ranges in spans.items():
+        ordered = sorted(ranges)
+        if any(a[1] > b[0] for a, b in zip(ordered, ordered[1:])):
+            raise ValueError("Overlapping KV rows within a receive plan")
+        for other, plan in reservations.items():
+            if other == slot or handle not in plan:
+                continue
+            previous = plan[handle]
+            j = 0
+            for start, end in ordered:
+                while j < len(previous) and previous[j][1] <= start:
+                    j += 1
+                if j < len(previous) and previous[j][0] < end:
+                    raise ValueError(f"Private KV streams overlap in slots {slot} and {other}")
+        spans[handle] = ordered
+    reservations[slot] = spans
+
+
 class StreamTRT:
-    def __init__(self, llm, sampling, protocol, directory, slots, *, dev=None):
+    def __init__(self, llm, sampling, protocol, directory, slots, *, dev=None, isolated=False):
         self.llm, self.sampling, self.protocol, self.directory = llm, sampling, protocol, directory
         self.dev = dev
+        self.isolated = isolated
+        self.reservations = {}
         self.limit = slots
         self.writer_lock = Lock()
         self.requests = {}
@@ -52,8 +77,11 @@ class StreamTRT:
         if self.dev is not None:
             ids = ids[:-1]
             path = self.directory / f"slot-{slot}" / "receive.bin"
+            spans = {}
             destination = _read_receive_plan(self.dev, path, len(ids), FP16, self.mappings,
-                                             self.mapped, self.capacities, {})
+                                             self.mapped, self.capacities, spans)
+            if self.isolated:
+                reserve_ranges(self.reservations, slot, spans)
             self.by_tag[prompt_tag(ids)] = (req_id, slot, len(ids), destination)
         with self.writer_lock:
             self.requests[slot] = req_id
@@ -93,14 +121,17 @@ class StreamTRT:
         synchronize()
         started = perf_counter()
         copies = []
-        with exclusive_llama_cache(self.directory):
+        for req_id, slot, length, dst, trt_id in completed:
+            first = len(copies)
+            collect_copies(trt_id, length, dst, copies)
+            self.finished[req_id] = {"prefix_tokens": length,
+                                     "kv_bytes": sum(size for _, _, size in copies[first:])}
+        metrics = {}
+        prepared = perf_counter()
+        with cache_guard(self.directory, self.isolated):
             acquired = perf_counter()
-            for req_id, slot, length, dst, trt_id in completed:
-                first = len(copies)
-                collect_copies(trt_id, length, dst, copies)
-                self.finished[req_id] = {"prefix_tokens": length,
-                                         "kv_bytes": sum(size for _, _, size in copies[first:])}
-            metrics = {}
+            # Device.phase synchronizes its CUDA completion event on exit,
+            # before the future can publish "placed" and activate the slot.
             with self.dev.phase("kv_continuous_handoff", metrics) as copy:
                 for target, source, size in copies:
                     copy(target, source, size)
@@ -108,5 +139,7 @@ class StreamTRT:
         # One forward can finish several requests. Record the shared copy only
         # once and annotate each request with its wait to observe the handoff.
         for index, (req_id, *_rest) in enumerate(completed):
-            self.finished[req_id].update(handoff_ms=(done - started) * 1000, lock_wait_ms=(acquired - started) * 1000,
+            self.finished[req_id].update(handoff_ms=(done - started) * 1000,
+                                         lock_wait_ms=0.0 if self.isolated else (acquired - prepared) * 1000,
+                                         plan_ms=(prepared - started) * 1000,
                                          handoff_cuda_ms=metrics["cuda_event_ms"] if index == 0 else 0)
